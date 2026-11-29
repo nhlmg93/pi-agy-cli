@@ -68,7 +68,8 @@ export function runEpisode(
       signatureMatches:
         parked !== undefined &&
         parked.handle.spec.model === request.model.id &&
-        parked.handle.spec.cwd === cwd,
+        parked.handle.spec.cwd === cwd &&
+        parked.systemPrompt === resolved.systemPrompt,
       prefixMatches:
         parked !== undefined && parked.acknowledgedPrefixLength <= resolved.messages.length,
       pendingToolCallIds: parked?.pendingToolCallIds ?? [],
@@ -91,6 +92,7 @@ export function runEpisode(
           cwd,
         },
         tools,
+        resolved.systemPrompt,
       );
       pendingBlocks = buildAcpPromptBlocks(request.context, "spawn");
     } else if (mode === "handoff" && parked.activePrompt) {

@@ -17,6 +17,12 @@ export interface ParkedProcess {
   readonly activePrompt?: Promise<AcpPromptOutcome>;
   /** agy model id (effort variant) the session currently runs. */
   readonly currentAgyModelId: string;
+  /**
+   * pi system prompt imported at spawn. agy only receives it on spawn, so a
+   * changed prompt (e.g. an extension's before_agent_start addition) must
+   * retire the process instead of continuing with stale instructions.
+   */
+  readonly systemPrompt: string;
 }
 
 export interface ProcessPool {
@@ -24,6 +30,7 @@ export interface ProcessPool {
   readonly launch: (
     spec: AgyLaunchSpec,
     tools?: readonly Tool[],
+    systemPrompt?: string,
   ) => Effect.Effect<ParkedProcess, AgyProcessError>;
   readonly park: (sessionKey: string, parked: ParkedProcess) => Effect.Effect<void>;
   readonly retireInBackground: (parked: ParkedProcess) => Effect.Effect<void>;
@@ -82,6 +89,7 @@ export function makeProcessPool(cap: number): ProcessPool {
   const launch = (
     spec: AgyLaunchSpec,
     tools: readonly Tool[] = [],
+    systemPrompt = "",
   ): Effect.Effect<ParkedProcess, AgyProcessError> =>
     Effect.gen(function* () {
       const scope = yield* Scope.make();
@@ -92,6 +100,7 @@ export function makeProcessPool(cap: number): ProcessPool {
         acknowledgedPrefixLength: 0,
         pendingToolCallIds: [],
         currentAgyModelId: spec.agyModelId,
+        systemPrompt,
       };
     });
 
