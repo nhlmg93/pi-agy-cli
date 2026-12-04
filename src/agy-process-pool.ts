@@ -6,8 +6,14 @@
 import type { Tool } from "@earendil-works/pi-ai";
 import { Effect, Exit, Scope } from "effect";
 import type { AgyLaunchSpec } from "./agy-cli.ts";
-import { spawnAgyProcess, type AcpPromptOutcome, type AgyProcessHandle } from "./agy-process.ts";
+import {
+  killProcessGroup,
+  spawnAgyProcess,
+  type AcpPromptOutcome,
+  type AgyProcessHandle,
+} from "./agy-process.ts";
 import type { AgyProcessError } from "./errors.ts";
+import { snapshotToolDigests } from "./tool-mapping.ts";
 
 export interface ParkedProcess {
   readonly handle: AgyProcessHandle;
@@ -23,6 +29,12 @@ export interface ParkedProcess {
    * retire the process instead of continuing with stale instructions.
    */
   readonly systemPrompt: string;
+  /** Digests of active Pi tools last advertised to this session. */
+  readonly toolDigests: ReadonlyMap<string, string>;
+  /** Floor index in `gen_metadata` for the current model (advances on model switch). */
+  readonly metaFloorIdx: number;
+  /** Last inspected `steps.idx` in the session SQLite DB. */
+  readonly lastStepIdx: number;
 }
 
 export interface ProcessPool {
@@ -63,9 +75,7 @@ export function makeProcessPool(cap: number): ProcessPool {
 
   const killAllSync = (): void => {
     for (const parked of parkedBySession.values()) {
-      if (!parked.handle.child.killed) {
-        parked.handle.child.kill("SIGKILL");
-      }
+      killProcessGroup(parked.handle.child);
       void parked.handle.mcp.close();
     }
     parkedBySession.clear();
@@ -101,6 +111,9 @@ export function makeProcessPool(cap: number): ProcessPool {
         pendingToolCallIds: [],
         currentAgyModelId: spec.agyModelId,
         systemPrompt,
+        toolDigests: snapshotToolDigests(tools),
+        metaFloorIdx: 0,
+        lastStepIdx: -1,
       };
     });
 

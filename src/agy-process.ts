@@ -8,6 +8,7 @@ import type { Tool } from "@earendil-works/pi-ai";
 import { Effect, Scope } from "effect";
 import { buildAgyArgs, buildAgyEnv, type AgyLaunchSpec } from "./agy-cli.ts";
 import {
+  encodeJsonRpcError,
   encodeJsonRpcNotification,
   encodeJsonRpcRequest,
   encodeJsonRpcResponse,
@@ -61,6 +62,51 @@ function mapAcpStopReason(raw: unknown): "stop" | "length" | "toolUse" {
   return "stop";
 }
 
+const MAX_STDERR_BYTES = 64 * 1024;
+
+function redactStderr(text: string): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\bya29\.[A-Za-z0-9._~+/=-]+/g, "ya29.[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}/g, "AIza[REDACTED]")
+    .replace(
+      /([?&](?:code|token|access_token|refresh_token|client_secret|key)=)[^&\s]+/gi,
+      "$1[REDACTED]",
+    );
+}
+
+function appendStderrTail(current: string, chunk: string): string {
+  const combined = current + chunk;
+  if (combined.length <= MAX_STDERR_BYTES) return combined;
+  return combined.slice(combined.length - MAX_STDERR_BYTES);
+}
+
+export function killProcessGroup(child: ChildProcess): void {
+  if (child.killed) return;
+  const pid = child.pid;
+  if (pid && process.platform !== "win32") {
+    try {
+      process.kill(-pid, "SIGTERM");
+      const timer = setTimeout(() => {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // Process group already exited.
+        }
+      }, 1500);
+      timer.unref();
+      return;
+    } catch {
+      // Fall through to direct child kill.
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // Already exited.
+  }
+}
+
 export function spawnAgyProcess(
   spec: AgyLaunchSpec,
   initialTools: readonly Tool[] = [],
@@ -76,11 +122,12 @@ export function spawnAgyProcess(
           cwd: spec.cwd,
           env: buildAgyEnv(),
           stdio: ["pipe", "pipe", "pipe"],
+          detached: process.platform !== "win32",
         });
 
         let stderrBuffer = "";
         child.stderr?.on("data", (chunk: Buffer) => {
-          stderrBuffer += chunk.toString("utf8");
+          stderrBuffer = appendStderrTail(stderrBuffer, redactStderr(chunk.toString("utf8")));
         });
 
         let rpcSeq = 1;
@@ -88,6 +135,8 @@ export function spawnAgyProcess(
         let updateListener: ((update: AcpSessionUpdate) => void) | undefined;
         let exitListener: ((err: AgyProcessError) => void) | undefined;
         let contextUsage: AcpContextUsage | undefined;
+        let sessionReady = false;
+        let activePromptCount = 0;
         let closed = false;
 
         const writeRaw = (payload: string): void => {
@@ -160,11 +209,23 @@ export function spawnAgyProcess(
           if (typeof msg.method === "string" && msg.id !== undefined) {
             if (msg.method === "session/request_permission") {
               const params = (msg.params ?? {}) as AcpPermissionRequestParams;
-              const optionId = selectPermissionOptionId(params);
+              const optionId = selectPermissionOptionId(params, {
+                sessionReady,
+                hasActivePrompt: activePromptCount > 0,
+                allowedToolNames: mcp.getAdvertisedToolNames(),
+              });
               writeRaw(
                 encodeJsonRpcResponse(msg.id as number | string, {
                   outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" },
                 }),
+              );
+            } else {
+              writeRaw(
+                encodeJsonRpcError(
+                  msg.id as number | string,
+                  -32601,
+                  `Unsupported agent request: ${msg.method}`,
+                ),
               );
             }
             return;
@@ -193,9 +254,7 @@ export function spawnAgyProcess(
         const close = Effect.sync(() => {
           closed = true;
           rl?.close();
-          if (!child.killed) {
-            child.kill("SIGKILL");
-          }
+          killProcessGroup(child);
         });
 
         // Perform ACP handshake: initialize -> session/new -> set_model (effort variant)
@@ -223,6 +282,7 @@ export function spawnAgyProcess(
               sessionId,
               modelId: spec.agyModelId,
             });
+            sessionReady = true;
 
             resume(
               Effect.succeed({
@@ -232,14 +292,19 @@ export function spawnAgyProcess(
                 child,
                 mcp,
                 startPrompt: async (blocks) => {
-                  const res = await sendRequest("session/prompt", {
-                    sessionId,
-                    prompt: blocks,
-                  });
-                  return {
-                    stopReason: mapAcpStopReason(res.stopReason),
-                    usage: extractAcpUsage(res.usage),
-                  };
+                  activePromptCount++;
+                  try {
+                    const res = await sendRequest("session/prompt", {
+                      sessionId,
+                      prompt: blocks,
+                    });
+                    return {
+                      stopReason: mapAcpStopReason(res.stopReason),
+                      usage: extractAcpUsage(res.usage),
+                    };
+                  } finally {
+                    activePromptCount = Math.max(0, activePromptCount - 1);
+                  }
                 },
                 setModel: async (agyModelId) => {
                   await sendRequest("session/set_model", { sessionId, modelId: agyModelId });
@@ -260,7 +325,7 @@ export function spawnAgyProcess(
             );
           } catch (err) {
             rl?.close();
-            if (!child.killed) child.kill("SIGKILL");
+            killProcessGroup(child);
             const procErr =
               err instanceof AgyProcessError
                 ? err

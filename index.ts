@@ -77,6 +77,24 @@ export default function (pi: ExtensionAPI): void {
     },
   });
 
+  pi.on("cache_warming_decision", (_event, ctx) => {
+    if (ctx.model?.provider === PROVIDER_ID) {
+      return { action: "stop" };
+    }
+    return undefined;
+  });
+
+  pi.on("session_before_compact", (event, ctx) => {
+    if (
+      ctx.model?.provider === PROVIDER_ID &&
+      event.reason === "threshold" &&
+      ctx.model.contextWindow <= 0
+    ) {
+      return { cancel: true };
+    }
+    return undefined;
+  });
+
   pi.registerProvider(PROVIDER_ID, {
     baseUrl: PROVIDER_ID,
     apiKey: "unused",

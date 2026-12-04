@@ -22,6 +22,23 @@ export function buildAgyArgs(spec: AgyLaunchSpec): readonly string[] {
   return args;
 }
 
+const STRIPPED_ENV_KEYS = [
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GEMINI_HOME",
+  "ELECTRON_RUN_AS_NODE",
+  "CHROME_CRASHPAD_PIPE_NAME",
+] as const;
+
 export function buildAgyEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return { ...baseEnv };
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of STRIPPED_ENV_KEYS) {
+    delete env[key];
+  }
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
+  env.PYTHONUNBUFFERED = "1";
+  if (env.AGY_CLI_AUTO_COMPACT_OVERRIDE === undefined) {
+    env.AGY_CLI_AUTO_COMPACT_OVERRIDE = "100%";
+  }
+  return env;
 }

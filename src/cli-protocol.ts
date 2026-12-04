@@ -2,7 +2,7 @@
  * ACP (Agent Client Protocol) JSON-RPC 2.0 wire protocol helpers for `agy acp`.
  */
 
-import { PI_MCP_TOOL_PREFIX } from "./tool-mapping.ts";
+import { PI_MCP_SERVER_NAME, PI_MCP_TOOL_PREFIX } from "./tool-mapping.ts";
 
 export interface AcpUsage {
   readonly inputTokens: number;
@@ -24,9 +24,22 @@ export interface AcpPermissionRequestParams {
   readonly toolCall?: {
     readonly toolCallId?: string;
     readonly name?: string;
+    readonly kind?: string;
+    readonly mcpServerName?: string;
+    readonly mcpToolName?: string;
+    readonly _meta?: Record<string, unknown>;
     readonly args?: Record<string, unknown>;
   };
   readonly options?: readonly AcpPermissionOption[];
+}
+
+export interface AcpPermissionContext {
+  /** Whether `session/new` has completed. Before that, always cancel. */
+  readonly sessionReady: boolean;
+  /** Whether an active prompt turn currently owns the session. */
+  readonly hasActivePrompt: boolean;
+  /** Currently advertised Pi MCP tool names (bare names, without prefix). */
+  readonly allowedToolNames?: ReadonlySet<string>;
 }
 
 export interface AcpPromptTextBlock {
@@ -88,27 +101,96 @@ export function encodeJsonRpcNotification(
   return JSON.stringify(payload) + "\n";
 }
 
-/**
- * Permission gate for `session/request_permission`:
- * - Allow pi-owned MCP tools (`mcp_pi-tools_*`) so they reach our loopback MCP bridge.
- * - Deny all native `agy` built-in tools so pi remains the sole tool executor.
- */
-export function selectPermissionOptionId(params: AcpPermissionRequestParams): string | undefined {
-  const toolName = params.toolCall?.name ?? "";
-  const options = params.options ?? [];
-  const isPiMcpTool = toolName.startsWith(PI_MCP_TOOL_PREFIX);
+export function encodeJsonRpcError(
+  id: number | string,
+  code: number,
+  message: string,
+): string {
+  return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\n";
+}
 
-  if (isPiMcpTool) {
-    const allow = options.find(
-      (opt) => opt.kind === "allow_once" || opt.kind === "allow_always" || opt.optionId === "allow",
-    );
-    return allow?.optionId ?? options[0]?.optionId;
+function extractPiMcpToolIdentity(
+  toolCall: AcpPermissionRequestParams["toolCall"],
+): string | undefined {
+  if (!toolCall) return undefined;
+  const candidates: string[] = [];
+
+  if (typeof toolCall.name === "string" && toolCall.name.length > 0) {
+    if (!toolCall.name.startsWith(PI_MCP_TOOL_PREFIX)) {
+      return undefined;
+    }
+    candidates.push(toolCall.name.slice(PI_MCP_TOOL_PREFIX.length));
   }
 
-  const deny = options.find(
-    (opt) => opt.kind === "reject_once" || opt.kind === "reject_always" || opt.optionId === "deny",
-  );
-  return deny?.optionId ?? options[options.length - 1]?.optionId;
+  if (typeof toolCall.mcpServerName === "string" || typeof toolCall.mcpToolName === "string") {
+    if (toolCall.mcpServerName !== PI_MCP_SERVER_NAME || typeof toolCall.mcpToolName !== "string") {
+      return undefined;
+    }
+    candidates.push(toolCall.mcpToolName);
+  }
+
+  const meta = toolCall._meta;
+  if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+    const metaServer = typeof meta.mcpServerName === "string" ? meta.mcpServerName : undefined;
+    const metaTool = typeof meta.mcpToolName === "string" ? meta.mcpToolName : undefined;
+    if (metaServer !== undefined || metaTool !== undefined) {
+      if (metaServer !== PI_MCP_SERVER_NAME || metaTool === undefined) {
+        return undefined;
+      }
+      candidates.push(metaTool);
+    }
+  }
+
+  if (candidates.length === 0) return undefined;
+  const first = candidates[0]!;
+  if (!first || candidates.some((c) => c !== first)) return undefined;
+  return first;
+}
+
+/**
+ * Fail-closed permission gate for `session/request_permission`:
+ * - Returns `undefined` (caller sends `cancelled`) before `session/new` completes.
+ * - Rejects (`reject_once`) when no active turn owns the session.
+ * - Grants `allow_once` (never `allow_always`) only when structured tool metadata
+ *   unambiguously identifies a `pi-tools` MCP tool in the advertised set.
+ * - Rejects all native `agy` built-in tools so pi remains the sole tool executor.
+ */
+export function selectPermissionOptionId(
+  params: AcpPermissionRequestParams,
+  context?: AcpPermissionContext,
+): string | undefined {
+  const options = params.options ?? [];
+
+  if (context && !context.sessionReady) {
+    return undefined;
+  }
+
+  const pickReject = (): string | undefined => {
+    const deny = options.find(
+      (opt) => opt.kind === "reject_once" || opt.optionId === "deny" || opt.kind === "reject_always",
+    );
+    return deny?.optionId;
+  };
+
+  if (context && !context.hasActivePrompt) {
+    return pickReject();
+  }
+
+  const piToolName = extractPiMcpToolIdentity(params.toolCall);
+  const isAllowed =
+    piToolName !== undefined &&
+    (context?.allowedToolNames === undefined || context.allowedToolNames.has(piToolName));
+
+  if (isAllowed) {
+    const allowOnce = options.find(
+      (opt) =>
+        opt.kind === "allow_once" ||
+        (opt.optionId === "allow" && opt.kind !== "allow_always"),
+    );
+    return allowOnce?.optionId ?? pickReject();
+  }
+
+  return pickReject();
 }
 
 export function extractAcpUsage(raw: unknown): AcpUsage | undefined {

@@ -20,11 +20,12 @@ vp run trace -- tree --last
 
 ## Architecture
 
-- `index.ts` — Effect-free extension entry point registering the `pi-agy-cli` provider
+- `index.ts` — Effect-free extension entry point registering the `pi-agy-cli` provider, cache-warming veto, and compaction guard
 - `src/provider-runtime.ts` — Effect runtime boundary (one fiber per call, single terminal event)
-- `src/episode.ts` & `src/episode-mode.ts` — Episode orchestration (`turn | handoff | spawn`)
-- `src/agy-process-pool.ts` & `src/agy-process.ts` — Scoped warm CLI process pool with leases & background retirement
-- `src/agy-cli.ts` & `src/cli-protocol.ts` — `agy -p --input-format stream-json --output-format stream-json` launch & NDJSON schema
-- `src/event-bridge.ts` — CLI stream events → pi `AssistantMessageEventStream`
-- `src/mcp-inband.ts` & `src/tool-mapping.ts` — Pi tool bridging
+- `src/episode.ts` & `src/episode-mode.ts` — Episode orchestration (`turn | handoff | spawn`), prelude chunking, and dynamic tool deltas
+- `src/agy-process-pool.ts` & `src/agy-process.ts` — Scoped warm `agy acp` process pool with process-group cleanup & background retirement
+- `src/agy-cli.ts` & `src/cli-protocol.ts` — `agy acp --include-default-customizations=false` launch, hardened env, and fail-closed ACP JSON-RPC helpers
+- `src/event-bridge.ts` — ACP stream events → pi `AssistantMessageEventStream`
+- `src/mcp-inband.ts` & `src/tool-mapping.ts` — Loopback Streamable HTTP MCP bridge (bearer auth, SSE keepalives, `pi_await_result` relay, `pi_call_tool`, schema compaction, native image results)
+- `src/session-db.ts` — Read-only SQLite telemetry for context window metadata and hidden upstream API errors
 - `src/tracing.ts` & `scripts/trace.ts` — Content-free NDJSON span tracing

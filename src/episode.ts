@@ -22,12 +22,19 @@ import { createEventBridge } from "./event-bridge.ts";
 import type { HeldToolCall } from "./mcp-inband.ts";
 import {
   buildAcpPromptBlocks,
+  buildSpawnPrompts,
   extractTrailingToolResults,
   resolvePiRequest,
   type PiInputContext,
 } from "./pi-context.ts";
 import type { ProviderSettings } from "./provider-env.ts";
+import {
+  readSessionCursors,
+  readSessionTurnTelemetry,
+  resolveAgyAppDataDir,
+} from "./session-db.ts";
 import { resolveAgyModelId } from "./thinking-config.ts";
+import { diffToolSnapshots, snapshotToolDigests } from "./tool-mapping.ts";
 import { recordSpan } from "./tracing.ts";
 
 /** Brief window to coalesce simultaneous parallel MCP `tools/call` invocations. */
@@ -78,7 +85,11 @@ export function runEpisode(
 
     let active: ParkedProcess;
     let pendingBlocks: ReturnType<typeof buildAcpPromptBlocks> | undefined;
+    let preludePrompts: readonly ReturnType<typeof buildAcpPromptBlocks>[] = [];
     let existingPromptPromise: Promise<AcpPromptOutcome> | undefined;
+    let toolUpdateDelta = "";
+    const nextToolDigests = snapshotToolDigests(tools);
+    const appDataDir = resolveAgyAppDataDir();
 
     if (mode === "spawn" || !parked) {
       if (parked) {
@@ -94,13 +105,17 @@ export function runEpisode(
         tools,
         resolved.systemPrompt,
       );
-      pendingBlocks = buildAcpPromptBlocks(request.context, "spawn");
+      const spawnPrompts = buildSpawnPrompts(request.context);
+      preludePrompts = spawnPrompts.slice(0, -1);
+      pendingBlocks = spawnPrompts[spawnPrompts.length - 1];
     } else if (mode === "handoff" && parked.activePrompt) {
       active = parked;
+      toolUpdateDelta = diffToolSnapshots(parked.toolDigests, tools);
       active.handle.mcp.setTools(tools);
       existingPromptPromise = parked.activePrompt;
     } else {
       active = parked;
+      toolUpdateDelta = diffToolSnapshots(parked.toolDigests, tools);
       active.handle.mcp.setTools(tools);
       if (agyModelId !== parked.currentAgyModelId) {
         yield* Effect.tryPromise({
@@ -110,10 +125,47 @@ export function runEpisode(
               ? err
               : new AgyProcessError({ message: err instanceof Error ? err.message : String(err) }),
         }).pipe(Effect.tapError(() => request.pool.retireInBackground(active)));
-        active = { ...active, currentAgyModelId: agyModelId };
+        const cursorsAfterSwitch = readSessionCursors(appDataDir, active.handle.sessionId);
+        active = {
+          ...active,
+          currentAgyModelId: agyModelId,
+          metaFloorIdx: cursorsAfterSwitch.nextMetaIdx,
+        };
       }
-      pendingBlocks = buildAcpPromptBlocks(request.context, "turn");
+      pendingBlocks = buildAcpPromptBlocks(request.context, "turn", toolUpdateDelta || undefined);
     }
+
+    // Send any oversized instruction preludes before the live turn prompt.
+    for (const prelude of preludePrompts) {
+      if (request.options?.signal?.aborted) {
+        yield* request.pool.retireInBackground(active);
+        return yield* Effect.fail(new AgyAbortedError({ reason: "Request aborted" }));
+      }
+      const preludeCursors = readSessionCursors(appDataDir, active.handle.sessionId);
+      yield* Effect.tryPromise({
+        try: () => active.handle.startPrompt(prelude),
+        catch: (err) =>
+          err instanceof AgyProcessError
+            ? err
+            : new AgyProcessError({ message: err instanceof Error ? err.message : String(err) }),
+      }).pipe(Effect.tapError(() => request.pool.retireInBackground(active)));
+      const preludeTelemetry = readSessionTurnTelemetry(appDataDir, active.handle.sessionId, {
+        metaFloorIdx: active.metaFloorIdx,
+        lastStepIdx: preludeCursors.lastStepIdx,
+        checkHiddenErrors: true,
+      });
+      if (preludeTelemetry?.hiddenError) {
+        yield* request.pool.retireInBackground(active);
+        return yield* Effect.fail(
+          new AgyProcessError({ message: preludeTelemetry.hiddenError.message }),
+        );
+      }
+    }
+
+    const turnCursors =
+      mode === "handoff"
+        ? { nextMetaIdx: active.metaFloorIdx, lastStepIdx: active.lastStepIdx }
+        : readSessionCursors(appDataDir, active.handle.sessionId);
 
     const bridge = createEventBridge(request.stream, request.model);
 
@@ -234,9 +286,15 @@ export function runEpisode(
 
       // Listeners are now attached — start prompt or resolve held tool calls!
       if (mode === "handoff") {
-        for (const result of incomingToolResults) {
-          active.handle.mcp.resolveToolCall(result.toolCallId, result.text, result.isError);
-        }
+        incomingToolResults.forEach((result, idx) => {
+          const isLast = idx === incomingToolResults.length - 1;
+          active.handle.mcp.resolveToolCall(
+            result.toolCallId,
+            result.content,
+            result.isError,
+            isLast && toolUpdateDelta ? toolUpdateDelta : undefined,
+          );
+        });
       } else if (pendingBlocks) {
         promptPromise = active.handle.startPrompt(pendingBlocks);
       }
@@ -252,6 +310,22 @@ export function runEpisode(
           if (settled) return;
           if (heldCalls.length > 0) {
             flushToolCalls();
+            return;
+          }
+          const telemetry = readSessionTurnTelemetry(appDataDir, active.handle.sessionId, {
+            metaFloorIdx: active.metaFloorIdx,
+            lastStepIdx: turnCursors.lastStepIdx,
+            checkHiddenErrors: true,
+          });
+          if (telemetry?.hiddenError) {
+            finish(
+              Effect.fail(
+                new AgyProcessError({
+                  message: telemetry.hiddenError.message,
+                  stderr: active.handle.getStderr(),
+                }),
+              ),
+            );
             return;
           }
           emitUsage(outcome);
@@ -270,6 +344,8 @@ export function runEpisode(
         });
     }).pipe(Effect.tapError(() => request.pool.retireInBackground(active)));
 
+    const latestCursors = readSessionCursors(appDataDir, active.handle.sessionId);
+
     if (episodeOutcome.kind === "handoff") {
       yield* request.pool.park(sessionKey, {
         ...active,
@@ -277,6 +353,8 @@ export function runEpisode(
         acknowledgedPrefixLength: resolved.messages.length + 1,
         pendingToolCallIds: episodeOutcome.toolIds,
         activePrompt: promptPromise,
+        toolDigests: nextToolDigests,
+        lastStepIdx: turnCursors.lastStepIdx,
       });
     } else {
       yield* request.pool.park(sessionKey, {
@@ -284,6 +362,8 @@ export function runEpisode(
         acknowledgedPrefixLength: resolved.messages.length,
         pendingToolCallIds: [],
         activePrompt: undefined,
+        toolDigests: nextToolDigests,
+        lastStepIdx: latestCursors.lastStepIdx,
       });
     }
 
