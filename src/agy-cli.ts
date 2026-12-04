@@ -32,13 +32,17 @@ const STRIPPED_ENV_KEYS = [
 
 export function buildAgyEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
+
   for (const key of STRIPPED_ENV_KEYS) {
     delete env[key];
   }
+
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
   env.PYTHONUNBUFFERED = "1";
+
   if (env.AGY_CLI_AUTO_COMPACT_OVERRIDE === undefined) {
     env.AGY_CLI_AUTO_COMPACT_OVERRIDE = "100%";
   }
+
   return env;
 }

@@ -17,6 +17,7 @@ export interface CliAuthStatus {
 export async function probeCliAuthStatus(binary = "agy"): Promise<CliAuthStatus> {
   try {
     const { stdout } = await execFileAsync(binary, ["--help"], { timeout: 5_000 });
+
     return {
       available: stdout.length > 0,
       binary,
@@ -24,6 +25,7 @@ export async function probeCliAuthStatus(binary = "agy"): Promise<CliAuthStatus>
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+
     return {
       available: false,
       binary,

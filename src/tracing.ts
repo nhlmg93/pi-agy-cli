@@ -19,10 +19,12 @@ export function recordSpan(span: TraceSpan): Effect.Effect<void> {
     try {
       const file = traceFileForDate();
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+
       const record = {
         ts: new Date().toISOString(),
         ...span,
       };
+
       appendFileSync(file, JSON.stringify(record) + "\n", { mode: 0o600 });
     } catch {
       // Tracing must never fail a model call.

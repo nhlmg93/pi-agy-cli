@@ -3,11 +3,12 @@ import {
   encodeJsonRpcNotification,
   encodeJsonRpcRequest,
   encodeJsonRpcResponse,
+  extractAcpContextUsage,
   extractAcpUsage,
   parseAcpLine,
   selectPermissionOptionId,
 } from "../src/cli-protocol.ts";
-import { PI_MCP_TOOL_PREFIX } from "../src/tool-mapping.ts";
+import { PI_MCP_SERVER_NAME, PI_MCP_TOOL_PREFIX } from "../src/tool-mapping.ts";
 
 describe("cli-protocol", () => {
   it("parses valid JSON-RPC object lines and ignores empty, non-object, or malformed lines", () => {
@@ -46,6 +47,16 @@ describe("cli-protocol", () => {
       method: "session/cancel",
       params: { sessionId: "s1" },
     });
+
+    expect(JSON.parse(encodeJsonRpcRequest(2, "ping"))).toEqual({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "ping",
+    });
+    expect(JSON.parse(encodeJsonRpcNotification("ready"))).toEqual({
+      jsonrpc: "2.0",
+      method: "ready",
+    });
   });
 
   it("allows pi-tools MCP calls and denies native agy built-in tools", () => {
@@ -67,6 +78,82 @@ describe("cli-protocol", () => {
         options,
       }),
     ).toBe("deny");
+
+    expect(
+      selectPermissionOptionId(
+        { toolCall: { name: `${PI_MCP_TOOL_PREFIX}read` }, options },
+        { sessionReady: false, hasActivePrompt: true },
+      ),
+    ).toBeUndefined();
+
+    expect(
+      selectPermissionOptionId(
+        { toolCall: { name: `${PI_MCP_TOOL_PREFIX}read` }, options },
+        { sessionReady: true, hasActivePrompt: false },
+      ),
+    ).toBe("deny");
+
+    expect(
+      selectPermissionOptionId(
+        {
+          toolCall: {
+            mcpServerName: PI_MCP_SERVER_NAME,
+            mcpToolName: "read",
+            _meta: { mcpServerName: PI_MCP_SERVER_NAME, mcpToolName: "read" },
+          },
+          options,
+        },
+        { sessionReady: true, hasActivePrompt: true, allowedToolNames: new Set(["read"]) },
+      ),
+    ).toBe("allow");
+
+    expect(
+      selectPermissionOptionId(
+        {
+          toolCall: {
+            mcpServerName: "other-server",
+            mcpToolName: "read",
+          },
+          options,
+        },
+        { sessionReady: true, hasActivePrompt: true },
+      ),
+    ).toBe("deny");
+
+    expect(
+      selectPermissionOptionId(
+        {
+          toolCall: {
+            name: `${PI_MCP_TOOL_PREFIX}read`,
+            _meta: { mcpServerName: "other-server", mcpToolName: "read" },
+          },
+          options,
+        },
+        { sessionReady: true, hasActivePrompt: true },
+      ),
+    ).toBe("deny");
+
+    expect(
+      selectPermissionOptionId(
+        {
+          toolCall: {
+            name: `${PI_MCP_TOOL_PREFIX}read`,
+            mcpServerName: PI_MCP_SERVER_NAME,
+            mcpToolName: "write",
+          },
+          options,
+        },
+        { sessionReady: true, hasActivePrompt: true },
+      ),
+    ).toBe("deny");
+  });
+
+  it("extracts ACP context usage updates safely", () => {
+    expect(extractAcpContextUsage({ sessionUpdate: "agent_message_chunk" })).toBeUndefined();
+    expect(extractAcpContextUsage({ sessionUpdate: "usage_update", used: 10 })).toBeUndefined();
+    expect(
+      extractAcpContextUsage({ sessionUpdate: "usage_update", used: 120, size: 200_000 }),
+    ).toEqual({ used: 120, size: 200_000 });
   });
 
   it("extracts ACP usage objects safely", () => {

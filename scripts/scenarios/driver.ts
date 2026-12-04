@@ -45,9 +45,11 @@ async function collect(
   const stream = createAssistantMessageEventStream();
   runtime.startEpisode(stream, TEST_MODEL, context, options);
   const events: AssistantMessageEvent[] = [];
+
   for await (const ev of stream) {
     events.push(ev);
   }
+
   return events;
 }
 
@@ -70,8 +72,11 @@ export async function runAllScenarios(): Promise<void> {
       { messages: [{ role: "user", content: "hello", timestamp: 1 }] },
       { sessionId: "sess-warm" },
     );
+
     const done1 = turn1.find((e) => e.type === "done");
+
     if (!done1 || done1.type !== "done") throw new Error("warm-turn: turn 1 did not complete");
+
     if (done1.message.usage.totalTokens !== 18) {
       throw new Error(`warm-turn: expected 18 totalTokens, got ${done1.message.usage.totalTokens}`);
     }
@@ -81,15 +86,19 @@ export async function runAllScenarios(): Promise<void> {
       {
         messages: [
           { role: "user", content: "hello", timestamp: 1 },
+          done1.message,
           { role: "user", content: "follow up", timestamp: 2 },
         ],
       },
       { sessionId: "sess-warm", reasoning: "medium" },
     );
+
     const done2 = turn2.find((e) => e.type === "done");
+
     if (!done2 || done2.type !== "done") throw new Error("warm-turn: turn 2 did not complete");
 
     const pids = readFileSync(pidFile, "utf8").trim().split("\n").filter(Boolean);
+
     if (pids.length !== 1) {
       throw new Error(`warm-turn: expected 1 spawned process, got ${pids.length}`);
     }
@@ -100,6 +109,7 @@ export async function runAllScenarios(): Promise<void> {
       { messages: [{ role: "user", content: "think", timestamp: 3 }] },
       { sessionId: "sess-think" },
     );
+
     if (!thinkEvents.some((e) => e.type === "thinking_delta")) {
       throw new Error("think: expected thinking_delta event");
     }
@@ -113,14 +123,19 @@ export async function runAllScenarios(): Promise<void> {
       },
       { sessionId: "sess-handoff" },
     );
+
     const doneTool1 = toolTurn1.find((e) => e.type === "done");
+
     if (!doneTool1 || doneTool1.type !== "done" || doneTool1.reason !== "toolUse") {
       throw new Error("handoff: expected toolUse stopReason on turn 1");
     }
+
     const toolCallBlock = doneTool1.message.content.find((b) => b.type === "toolCall");
+
     if (!toolCallBlock || toolCallBlock.type !== "toolCall") {
       throw new Error("handoff: missing toolCall block");
     }
+
     // Verify agy's injected toolSummary was stripped
     if ("toolSummary" in toolCallBlock.arguments) {
       throw new Error("handoff: toolSummary was not stripped from tool arguments");
@@ -145,14 +160,18 @@ export async function runAllScenarios(): Promise<void> {
       },
       { sessionId: "sess-handoff" },
     );
+
     const doneTool2 = toolTurn2.find((e) => e.type === "done");
+
     if (!doneTool2 || doneTool2.type !== "done") {
       throw new Error("handoff: turn 2 did not complete");
     }
+
     const replyText = doneTool2.message.content
       .filter((b) => b.type === "text")
       .map((b) => b.text)
       .join("");
+
     if (!replyText.includes("TOOL-DONE FILE-CONTENTS-42")) {
       throw new Error(`handoff: unexpected reply text "${replyText}"`);
     }
@@ -163,12 +182,16 @@ export async function runAllScenarios(): Promise<void> {
       { messages: [{ role: "user", content: "native", timestamp: 6 }] },
       { sessionId: "sess-native" },
     );
+
     const nativeDone = nativeEvents.find((e) => e.type === "done");
+
     if (!nativeDone || nativeDone.type !== "done") throw new Error("native: did not complete");
+
     const nativeText = nativeDone.message.content
       .filter((b) => b.type === "text")
       .map((b) => b.text)
       .join("");
+
     if (!nativeText.includes("NATIVE-DENIED")) {
       throw new Error(`native: expected NATIVE-DENIED, got "${nativeText}"`);
     }
@@ -176,12 +199,15 @@ export async function runAllScenarios(): Promise<void> {
     // 5. Abort signal -> aborted terminal event
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 50);
+
     const abortEvents = await collect(
       runtime,
       { messages: [{ role: "user", content: "hang", timestamp: 7 }] },
       { sessionId: "sess-abort", signal: ac.signal },
     );
+
     const abortErr = abortEvents.find((e) => e.type === "error");
+
     if (!abortErr || abortErr.type !== "error" || abortErr.reason !== "aborted") {
       throw new Error("abort: expected aborted terminal error event");
     }
@@ -192,6 +218,7 @@ export async function runAllScenarios(): Promise<void> {
       { messages: [{ role: "user", content: "die", timestamp: 8 }] },
       { sessionId: "sess-die" },
     );
+
     if (!dieEvents.some((e) => e.type === "error")) {
       throw new Error("die: expected terminal error event");
     }
@@ -199,6 +226,7 @@ export async function runAllScenarios(): Promise<void> {
     // 7. Trace spans recorded
     const traceFile = traceFileForDate();
     const traceLines = readFileSync(traceFile, "utf8").trim().split("\n").filter(Boolean);
+
     if (traceLines.length < 6) {
       throw new Error(`traces: expected at least 6 spans, got ${traceLines.length}`);
     }
@@ -208,8 +236,10 @@ export async function runAllScenarios(): Promise<void> {
     );
   } finally {
     await runtime.shutdown();
+
     if (prevStateHome === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = prevStateHome;
+
     if (prevPidFile === undefined) delete process.env.AGY_STUB_PID_FILE;
     else process.env.AGY_STUB_PID_FILE = prevPidFile;
     rmSync(workDir, { recursive: true, force: true });

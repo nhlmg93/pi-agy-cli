@@ -12,6 +12,7 @@
 import type { ThinkingLevel, ThinkingLevelMap } from "@earendil-works/pi-ai";
 
 export const AGY_THOUGHT_LEVELS = ["low", "medium", "high", "xhigh"] as const;
+
 export type AgyThoughtLevel = (typeof AGY_THOUGHT_LEVELS)[number];
 
 /** pi levels from lowest to highest, as pi clamps them. */
@@ -37,16 +38,22 @@ export interface AgyModelRoute {
  */
 export function resolveAgyModelId(model: AgyModelRoute, reasoning?: ThinkingLevel): string {
   const map = model.thinkingLevelMap;
+
   if (!map) return model.id;
   const requested = reasoning === undefined ? 0 : PI_LEVEL_ORDER.indexOf(reasoning);
   const start = requested < 0 ? 0 : requested;
+
   for (let i = start; i < PI_LEVEL_ORDER.length; i++) {
-    const variant = map[PI_LEVEL_ORDER[i]!];
-    if (typeof variant === "string") return variant;
+    const variant = map[PI_LEVEL_ORDER[i]];
+
+    if (variant !== null && variant !== undefined) return variant;
   }
+
   for (let i = start - 1; i >= 0; i--) {
-    const variant = map[PI_LEVEL_ORDER[i]!];
-    if (typeof variant === "string") return variant;
+    const variant = map[PI_LEVEL_ORDER[i]];
+
+    if (variant !== null && variant !== undefined) return variant;
   }
+
   return model.id;
 }

@@ -6,7 +6,7 @@
 
 import { runAllScenarios } from "./scenarios/driver.ts";
 
-runAllScenarios().catch((err: unknown) => {
-  console.error("[pi-agy-cli] scenario failed:", err);
+runAllScenarios().catch((cause: unknown) => {
+  console.error("[pi-agy-cli] scenario failed:", cause);
   process.exit(1);
 });

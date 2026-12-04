@@ -10,6 +10,7 @@ export interface EpisodeDecisionInput {
   readonly prefixMatches: boolean;
   readonly pendingToolCallIds: readonly string[];
   readonly incomingToolResultIds: readonly string[];
+  readonly handoffResultsWithinLimit?: boolean;
 }
 
 export function decideEpisodeMode(input: EpisodeDecisionInput): EpisodeMode {
@@ -18,10 +19,14 @@ export function decideEpisodeMode(input: EpisodeDecisionInput): EpisodeMode {
   }
 
   if (input.pendingToolCallIds.length > 0) {
+    if (input.handoffResultsWithinLimit === false) return "spawn";
+
     const expected = new Set(input.pendingToolCallIds);
+
     const matchesExactly =
       input.incomingToolResultIds.length === expected.size &&
       input.incomingToolResultIds.every((id) => expected.has(id));
+
     return matchesExactly ? "handoff" : "spawn";
   }
 

@@ -12,6 +12,7 @@ import type {
   ThinkingContent,
   ToolCall,
 } from "@earendil-works/pi-ai";
+import { isStreamTerminated, markStreamTerminated } from "./terminal-event.ts";
 
 export type AgyStreamEvent =
   | { readonly type: "text_delta"; readonly text: string }
@@ -35,6 +36,7 @@ export type AgyStreamEvent =
 export interface EventBridge {
   readonly handleEvent: (event: AgyStreamEvent) => void;
   readonly getOutput: () => AssistantMessage;
+  readonly isTerminated: () => boolean;
 }
 
 export function createEventBridge(
@@ -42,6 +44,7 @@ export function createEventBridge(
   model: Model<Api>,
 ): EventBridge {
   const content: (TextContent | ThinkingContent | ToolCall)[] = [];
+
   const output: AssistantMessage = {
     role: "assistant",
     content,
@@ -74,6 +77,7 @@ export function createEventBridge(
   const closeActiveBlocks = (): void => {
     if (activeTextIndex !== undefined) {
       const block = content[activeTextIndex];
+
       if (block && block.type === "text") {
         stream.push({
           type: "text_end",
@@ -82,10 +86,13 @@ export function createEventBridge(
           partial: output,
         });
       }
+
       activeTextIndex = undefined;
     }
+
     if (activeThinkingIndex !== undefined) {
       const block = content[activeThinkingIndex];
+
       if (block && block.type === "thinking") {
         stream.push({
           type: "thinking_end",
@@ -94,11 +101,13 @@ export function createEventBridge(
           partial: output,
         });
       }
+
       activeThinkingIndex = undefined;
     }
   };
 
   const handleEvent = (event: AgyStreamEvent): void => {
+    if (isStreamTerminated(stream)) return;
     ensureStarted();
 
     switch (event.type) {
@@ -108,7 +117,9 @@ export function createEventBridge(
           content.push({ type: "text", text: "" });
           stream.push({ type: "text_start", contentIndex: activeTextIndex, partial: output });
         }
+
         const block = content[activeTextIndex];
+
         if (block && block.type === "text") {
           block.text += event.text;
           stream.push({
@@ -118,8 +129,10 @@ export function createEventBridge(
             partial: output,
           });
         }
+
         break;
       }
+
       case "thinking_delta": {
         if (activeThinkingIndex === undefined) {
           activeThinkingIndex = content.length;
@@ -130,7 +143,9 @@ export function createEventBridge(
             partial: output,
           });
         }
+
         const block = content[activeThinkingIndex];
+
         if (block && block.type === "thinking") {
           block.thinking += event.thinking;
           stream.push({
@@ -140,21 +155,26 @@ export function createEventBridge(
             partial: output,
           });
         }
+
         break;
       }
+
       case "tool_call": {
         const index = content.length;
+
         const toolCall: ToolCall = {
           type: "toolCall",
           id: event.id,
           name: event.name,
           arguments: event.arguments,
         };
+
         content.push(toolCall);
         stream.push({ type: "toolcall_start", contentIndex: index, partial: output });
         stream.push({ type: "toolcall_end", contentIndex: index, toolCall, partial: output });
         break;
       }
+
       case "usage": {
         output.usage.input = event.input;
         output.usage.output = event.output;
@@ -163,7 +183,9 @@ export function createEventBridge(
         output.usage.totalTokens = event.totalTokens;
         break;
       }
+
       case "done": {
+        if (!markStreamTerminated(stream)) break;
         closeActiveBlocks();
         output.stopReason = event.stopReason ?? "stop";
         stream.push({ type: "done", reason: output.stopReason, message: output });
@@ -176,5 +198,6 @@ export function createEventBridge(
   return {
     handleEvent,
     getOutput: () => output,
+    isTerminated: () => isStreamTerminated(stream),
   };
 }

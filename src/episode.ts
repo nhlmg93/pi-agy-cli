@@ -13,17 +13,21 @@ import type {
   Model,
   SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-import { Effect } from "effect";
+import { Effect, Option, Schema } from "effect";
 import type { AcpPromptOutcome, AcpSessionUpdate } from "./agy-process.ts";
 import type { ParkedProcess, ProcessPool } from "./agy-process-pool.ts";
+import { AcpChunkContentSchema } from "./cli-protocol.ts";
 import { decideEpisodeMode } from "./episode-mode.ts";
-import { AgyAbortedError, AgyProcessError } from "./errors.ts";
-import { createEventBridge } from "./event-bridge.ts";
+import { AgyAbortedError, AgyProcessError, type AgyTimeoutError } from "./errors.ts";
+import { createEventBridge, type EventBridge } from "./event-bridge.ts";
 import type { HeldToolCall } from "./mcp-inband.ts";
 import {
   buildAcpPromptBlocks,
   buildSpawnPrompts,
+  computeHistoryHash,
+  exceedsHandoffResultLimit,
   extractTrailingToolResults,
+  historyHashOfPrefix,
   resolvePiRequest,
   type PiInputContext,
 } from "./pi-context.ts";
@@ -43,339 +47,471 @@ const TOOL_BATCH_WINDOW_MS = 25;
 export interface EpisodeRequest {
   readonly stream: AssistantMessageEventStream;
   readonly model: Model<Api>;
+  readonly bridge?: EventBridge;
   readonly context: PiInputContext;
   readonly options?: SimpleStreamOptions;
   readonly settings: ProviderSettings;
   readonly pool: ProcessPool;
 }
 
+const decodeChunkContent = Schema.decodeUnknownOption(AcpChunkContentSchema);
+
 function extractChunkText(update: AcpSessionUpdate): string | undefined {
-  const content = update.content;
-  if (!content || typeof content !== "object" || Array.isArray(content)) return undefined;
-  const obj = content as Record<string, unknown>;
-  if (obj.type === "text" && typeof obj.text === "string") return obj.text;
-  return undefined;
+  const decoded = decodeChunkContent(update.content);
+
+  return Option.isSome(decoded) ? decoded.value.text : undefined;
 }
 
 export function runEpisode(
   request: EpisodeRequest,
-): Effect.Effect<void, AgyProcessError | AgyAbortedError> {
-  return Effect.gen(function* () {
-    const startMs = Date.now();
-    const sessionKey = request.options?.sessionId ?? "default";
-    const cwd = process.cwd();
-    const agyModelId = resolveAgyModelId(request.model, request.options?.reasoning);
-    const resolved = resolvePiRequest(request.context);
-    const tools = resolved.tools;
-    const incomingToolResults = extractTrailingToolResults(request.context);
+): Effect.Effect<void, AgyProcessError | AgyAbortedError | AgyTimeoutError> {
+  const sessionKey = request.options?.sessionId ?? "default";
 
-    const parked = yield* request.pool.take(sessionKey);
-    const mode = decideEpisodeMode({
-      hasParkedProcess: parked !== undefined,
-      signatureMatches:
-        parked !== undefined &&
-        parked.handle.spec.model === request.model.id &&
-        parked.handle.spec.cwd === cwd &&
-        parked.systemPrompt === resolved.systemPrompt,
-      prefixMatches:
-        parked !== undefined && parked.acknowledgedPrefixLength <= resolved.messages.length,
-      pendingToolCallIds: parked?.pendingToolCallIds ?? [],
-      incomingToolResultIds: incomingToolResults.map((r) => r.toolCallId),
-    });
-
-    let active: ParkedProcess;
-    let pendingBlocks: ReturnType<typeof buildAcpPromptBlocks> | undefined;
-    let preludePrompts: readonly ReturnType<typeof buildAcpPromptBlocks>[] = [];
-    let existingPromptPromise: Promise<AcpPromptOutcome> | undefined;
-    let toolUpdateDelta = "";
-    const nextToolDigests = snapshotToolDigests(tools);
-    const appDataDir = resolveAgyAppDataDir();
-
-    if (mode === "spawn" || !parked) {
-      if (parked) {
-        yield* request.pool.retireInBackground(parked);
-      }
-      active = yield* request.pool.launch(
-        {
-          binary: request.settings.binary,
-          model: request.model.id,
-          agyModelId,
-          cwd,
-        },
-        tools,
-        resolved.systemPrompt,
-      );
-      const spawnPrompts = buildSpawnPrompts(request.context);
-      preludePrompts = spawnPrompts.slice(0, -1);
-      pendingBlocks = spawnPrompts[spawnPrompts.length - 1];
-    } else if (mode === "handoff" && parked.activePrompt) {
-      active = parked;
-      toolUpdateDelta = diffToolSnapshots(parked.toolDigests, tools);
-      active.handle.mcp.setTools(tools);
-      existingPromptPromise = parked.activePrompt;
-    } else {
-      active = parked;
-      toolUpdateDelta = diffToolSnapshots(parked.toolDigests, tools);
-      active.handle.mcp.setTools(tools);
-      if (agyModelId !== parked.currentAgyModelId) {
-        yield* Effect.tryPromise({
-          try: () => active.handle.setModel(agyModelId),
-          catch: (err) =>
-            err instanceof AgyProcessError
-              ? err
-              : new AgyProcessError({ message: err instanceof Error ? err.message : String(err) }),
-        }).pipe(Effect.tapError(() => request.pool.retireInBackground(active)));
-        const cursorsAfterSwitch = readSessionCursors(appDataDir, active.handle.sessionId);
-        active = {
-          ...active,
-          currentAgyModelId: agyModelId,
-          metaFloorIdx: cursorsAfterSwitch.nextMetaIdx,
-        };
-      }
-      pendingBlocks = buildAcpPromptBlocks(request.context, "turn", toolUpdateDelta || undefined);
-    }
-
-    // Send any oversized instruction preludes before the live turn prompt.
-    for (const prelude of preludePrompts) {
+  return request.pool.withSessionLease(
+    sessionKey,
+    Effect.gen(function* () {
       if (request.options?.signal?.aborted) {
-        yield* request.pool.retireInBackground(active);
-        return yield* Effect.fail(new AgyAbortedError({ reason: "Request aborted" }));
+        return yield* Effect.interrupt;
       }
-      const preludeCursors = readSessionCursors(appDataDir, active.handle.sessionId);
-      yield* Effect.tryPromise({
-        try: () => active.handle.startPrompt(prelude),
-        catch: (err) =>
-          err instanceof AgyProcessError
-            ? err
-            : new AgyProcessError({ message: err instanceof Error ? err.message : String(err) }),
-      }).pipe(Effect.tapError(() => request.pool.retireInBackground(active)));
-      const preludeTelemetry = readSessionTurnTelemetry(appDataDir, active.handle.sessionId, {
-        metaFloorIdx: active.metaFloorIdx,
-        lastStepIdx: preludeCursors.lastStepIdx,
-        checkHiddenErrors: true,
+
+      const startMs = Date.now();
+      const cwd = process.cwd();
+      const agyModelId = resolveAgyModelId(request.model, request.options?.reasoning);
+      const resolved = resolvePiRequest(request.context);
+      const tools = resolved.tools;
+      const incomingToolResults = extractTrailingToolResults(request.context);
+
+      const parked = yield* request.pool.take(sessionKey);
+
+      const prefixMatches =
+        parked !== undefined &&
+        parked.acknowledgedPrefixLength > 0 &&
+        resolved.messages.length > parked.acknowledgedPrefixLength &&
+        historyHashOfPrefix(resolved.messages, parked.acknowledgedPrefixLength) ===
+          parked.acknowledgedHistoryHash;
+
+      const mode = decideEpisodeMode({
+        hasParkedProcess: parked !== undefined,
+        signatureMatches:
+          parked !== undefined &&
+          parked.handle.spec.model === request.model.id &&
+          parked.handle.spec.cwd === cwd &&
+          parked.systemPrompt === resolved.systemPrompt,
+        prefixMatches,
+        pendingToolCallIds: parked?.pendingToolCallIds ?? [],
+        incomingToolResultIds: incomingToolResults.map((r) => r.toolCallId),
+        handoffResultsWithinLimit: !exceedsHandoffResultLimit(incomingToolResults),
       });
-      if (preludeTelemetry?.hiddenError) {
-        yield* request.pool.retireInBackground(active);
-        return yield* Effect.fail(
-          new AgyProcessError({ message: preludeTelemetry.hiddenError.message }),
+
+      let active: ParkedProcess;
+      let pendingBlocks: ReturnType<typeof buildAcpPromptBlocks> | undefined;
+      let preludePrompts: readonly ReturnType<typeof buildAcpPromptBlocks>[] = [];
+      let existingPromptPromise: Promise<AcpPromptOutcome> | undefined;
+      let toolUpdateDelta = "";
+      const nextToolDigests = snapshotToolDigests(tools);
+      const appDataDir = resolveAgyAppDataDir();
+
+      if (mode === "spawn" || !parked) {
+        if (parked) {
+          yield* request.pool.retireInBackground(parked);
+        }
+
+        active = yield* request.pool.launch(
+          {
+            binary: request.settings.binary,
+            model: request.model.id,
+            agyModelId,
+            cwd,
+          },
+          tools,
+          resolved.systemPrompt,
         );
+        const spawnPrompts = buildSpawnPrompts(request.context);
+        preludePrompts = spawnPrompts.slice(0, -1);
+        pendingBlocks = spawnPrompts[spawnPrompts.length - 1];
+      } else if (mode === "handoff" && parked.activePrompt) {
+        active = parked;
+        toolUpdateDelta = diffToolSnapshots(parked.toolDigests, tools);
+        active.handle.mcp.setTools(tools);
+        existingPromptPromise = parked.activePrompt;
+      } else {
+        active = parked;
+        toolUpdateDelta = diffToolSnapshots(parked.toolDigests, tools);
+        active.handle.mcp.setTools(tools);
+        pendingBlocks = buildAcpPromptBlocks(request.context, "turn", toolUpdateDelta || undefined);
       }
-    }
 
-    const turnCursors =
-      mode === "handoff"
-        ? { nextMetaIdx: active.metaFloorIdx, lastStepIdx: active.lastStepIdx }
-        : readSessionCursors(appDataDir, active.handle.sessionId);
+      const bridge = request.bridge ?? createEventBridge(request.stream, request.model);
 
-    const bridge = createEventBridge(request.stream, request.model);
+      let retiredActive = false;
 
-    /**
-     * Reports the context agy holds now. `session/prompt` usage sums every model
-     * call of a prompt (which spans all of pi's tool round trips), so it is used
-     * only when agy sent no `usage_update`.
-     */
-    const emitUsage = (outcome?: AcpPromptOutcome): void => {
-      const context = active.handle.getContextUsage();
-      if (context) {
-        bridge.handleEvent({
-          type: "usage",
-          input: context.used,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: context.used,
-        });
-      } else if (outcome?.usage) {
-        bridge.handleEvent({
-          type: "usage",
-          input: outcome.usage.inputTokens,
-          output: outcome.usage.outputTokens,
-          cacheRead: outcome.usage.cachedReadTokens,
-          cacheWrite: outcome.usage.cachedWriteTokens,
-          totalTokens: outcome.usage.totalTokens,
-        });
-      }
-    };
-    let promptPromise: Promise<AcpPromptOutcome> | undefined = existingPromptPromise;
+      const retireActiveOnce = (): Effect.Effect<void> => {
+        if (retiredActive) return Effect.void;
+        retiredActive = true;
 
-    const episodeOutcome = yield* Effect.callback<
-      | { readonly kind: "completed" }
-      | { readonly kind: "handoff"; readonly toolIds: readonly string[] },
-      AgyProcessError | AgyAbortedError
-    >((resume) => {
-      let settled = false;
-      const heldCalls: HeldToolCall[] = [];
-      let batchTimer: ReturnType<typeof setTimeout> | undefined;
-
-      const cleanupListeners = (): void => {
-        if (batchTimer) {
-          clearTimeout(batchTimer);
-          batchTimer = undefined;
-        }
-        active.handle.setUpdateListener(undefined);
-        active.handle.setExitListener(undefined);
-        active.handle.mcp.setOnToolCall(undefined);
-        if (abortHandler && request.options?.signal) {
-          request.options.signal.removeEventListener("abort", abortHandler);
-        }
+        return request.pool.retireInBackground(active);
       };
 
-      const finish = (
-        effect: Effect.Effect<
-          | { readonly kind: "completed" }
-          | { readonly kind: "handoff"; readonly toolIds: readonly string[] },
-          AgyProcessError | AgyAbortedError
-        >,
-      ): void => {
-        if (settled) return;
-        settled = true;
-        cleanupListeners();
-        resume(effect);
+      let promptCancelled = false;
+
+      const cancelPromptOnce = (): void => {
+        if (promptCancelled) return;
+        promptCancelled = true;
+        active.handle.cancelPrompt();
       };
 
-      const flushToolCalls = (): void => {
-        if (settled || heldCalls.length === 0) return;
-        for (const call of heldCalls) {
+      /**
+       * Reports the context agy holds now. `session/prompt` usage sums every model
+       * call of a prompt (which spans all of pi's tool round trips), so it is used
+       * only when agy sent no `usage_update`.
+       */
+      const emitUsage = (outcome?: AcpPromptOutcome): void => {
+        const context = active.handle.getContextUsage();
+
+        if (context) {
           bridge.handleEvent({
-            type: "tool_call",
-            id: call.id,
-            name: call.name,
-            arguments: call.arguments,
+            type: "usage",
+            input: context.used,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: context.used,
+          });
+        } else if (outcome?.usage) {
+          bridge.handleEvent({
+            type: "usage",
+            input: outcome.usage.inputTokens,
+            output: outcome.usage.outputTokens,
+            cacheRead: outcome.usage.cachedReadTokens,
+            cacheWrite: outcome.usage.cachedWriteTokens,
+            totalTokens: outcome.usage.totalTokens,
           });
         }
-        emitUsage();
-        bridge.handleEvent({ type: "done", stopReason: "toolUse" });
-        finish(Effect.succeed({ kind: "handoff", toolIds: heldCalls.map((c) => c.id) }));
       };
 
-      const abortHandler = (): void => {
-        active.handle.cancelPrompt();
-        finish(Effect.fail(new AgyAbortedError({ reason: "Request aborted" })));
-      };
+      let promptPromise: Promise<AcpPromptOutcome> | undefined = existingPromptPromise;
 
-      if (request.options?.signal) {
-        if (request.options.signal.aborted) {
-          abortHandler();
-          return;
+      const episodeOutcome = yield* Effect.gen(function* () {
+        if (mode === "turn" && agyModelId !== active.currentAgyModelId) {
+          yield* Effect.tryPromise({
+            try: () => active.handle.setModel(agyModelId),
+            catch: (err) =>
+              err instanceof AgyProcessError
+                ? err
+                : new AgyProcessError({
+                    message: err instanceof Error ? err.message : String(err),
+                  }),
+          }).pipe(Effect.tapError(() => retireActiveOnce()));
+          const cursorsAfterSwitch = readSessionCursors(appDataDir, active.handle.sessionId);
+          active = {
+            ...active,
+            currentAgyModelId: agyModelId,
+            metaFloorIdx: cursorsAfterSwitch.nextMetaIdx,
+          };
         }
-        request.options.signal.addEventListener("abort", abortHandler, { once: true });
-      }
 
-      active.handle.setExitListener((err) => {
-        finish(Effect.fail(err));
-      });
+        // Send any oversized instruction preludes before the live turn prompt.
+        for (const prelude of preludePrompts) {
+          if (request.options?.signal?.aborted) {
+            yield* retireActiveOnce();
 
-      active.handle.setUpdateListener((update) => {
-        if (settled) return;
-        const kind = update.sessionUpdate;
-        if (kind === "agent_message_chunk") {
-          const text = extractChunkText(update);
-          if (text) bridge.handleEvent({ type: "text_delta", text });
-        } else if (kind === "agent_thought_chunk") {
-          const thinking = extractChunkText(update);
-          if (thinking) bridge.handleEvent({ type: "thinking_delta", thinking });
-        }
-      });
-
-      active.handle.mcp.setOnToolCall((call) => {
-        if (settled) return;
-        heldCalls.push(call);
-        if (batchTimer) clearTimeout(batchTimer);
-        batchTimer = setTimeout(flushToolCalls, TOOL_BATCH_WINDOW_MS);
-      });
-
-      // Listeners are now attached — start prompt or resolve held tool calls!
-      if (mode === "handoff") {
-        incomingToolResults.forEach((result, idx) => {
-          const isLast = idx === incomingToolResults.length - 1;
-          active.handle.mcp.resolveToolCall(
-            result.toolCallId,
-            result.content,
-            result.isError,
-            isLast && toolUpdateDelta ? toolUpdateDelta : undefined,
-          );
-        });
-      } else if (pendingBlocks) {
-        promptPromise = active.handle.startPrompt(pendingBlocks);
-      }
-
-      const activePromise = promptPromise;
-      if (!activePromise) {
-        finish(Effect.fail(new AgyProcessError({ message: "Missing in-flight ACP prompt" })));
-        return;
-      }
-
-      void activePromise
-        .then((outcome) => {
-          if (settled) return;
-          if (heldCalls.length > 0) {
-            flushToolCalls();
-            return;
+            return yield* Effect.interrupt;
           }
-          const telemetry = readSessionTurnTelemetry(appDataDir, active.handle.sessionId, {
+
+          const preludeCursors = readSessionCursors(appDataDir, active.handle.sessionId);
+          yield* Effect.tryPromise({
+            try: () => active.handle.startPrompt(prelude),
+            catch: (err) =>
+              err instanceof AgyProcessError
+                ? err
+                : new AgyProcessError({
+                    message: err instanceof Error ? err.message : String(err),
+                  }),
+          }).pipe(Effect.tapError(() => retireActiveOnce()));
+
+          const preludeTelemetry = readSessionTurnTelemetry(appDataDir, active.handle.sessionId, {
             metaFloorIdx: active.metaFloorIdx,
-            lastStepIdx: turnCursors.lastStepIdx,
+            lastStepIdx: preludeCursors.lastStepIdx,
             checkHiddenErrors: true,
           });
-          if (telemetry?.hiddenError) {
-            finish(
-              Effect.fail(
-                new AgyProcessError({
-                  message: telemetry.hiddenError.message,
-                  stderr: active.handle.getStderr(),
-                }),
-              ),
+
+          if (preludeTelemetry?.hiddenError) {
+            yield* retireActiveOnce();
+
+            return yield* Effect.fail(
+              new AgyProcessError({ message: preludeTelemetry.hiddenError.message }),
             );
+          }
+        }
+
+        const turnCursors =
+          mode === "handoff"
+            ? { nextMetaIdx: active.metaFloorIdx, lastStepIdx: active.lastStepIdx }
+            : readSessionCursors(appDataDir, active.handle.sessionId);
+
+        const result = yield* Effect.callback<
+          | { readonly kind: "completed"; readonly lastStepIdx: number }
+          | {
+              readonly kind: "handoff";
+              readonly toolIds: readonly string[];
+              readonly lastStepIdx: number;
+            },
+          AgyProcessError | AgyAbortedError | AgyTimeoutError
+        >((resume, fiberSignal) => {
+          let settled = false;
+          const heldCalls: HeldToolCall[] = [];
+          let batchTimer: ReturnType<typeof setTimeout> | undefined;
+
+          const cleanupListeners = (): void => {
+            if (batchTimer) {
+              clearTimeout(batchTimer);
+              batchTimer = undefined;
+            }
+
+            active.handle.setUpdateListener(undefined);
+            active.handle.setExitListener(undefined);
+            active.handle.mcp.setOnToolCall(undefined);
+
+            if (abortHandler && request.options?.signal) {
+              request.options.signal.removeEventListener("abort", abortHandler);
+            }
+          };
+
+          const finish = (
+            effect: Effect.Effect<
+              | { readonly kind: "completed"; readonly lastStepIdx: number }
+              | {
+                  readonly kind: "handoff";
+                  readonly toolIds: readonly string[];
+                  readonly lastStepIdx: number;
+                },
+              AgyProcessError | AgyAbortedError | AgyTimeoutError
+            >,
+          ): void => {
+            if (settled) return;
+            settled = true;
+            cleanupListeners();
+            resume(effect);
+          };
+
+          const flushToolCalls = (): void => {
+            if (settled || heldCalls.length === 0) return;
+            settled = true;
+            cleanupListeners();
+
+            for (const call of heldCalls) {
+              bridge.handleEvent({
+                type: "tool_call",
+                id: call.id,
+                name: call.name,
+                arguments: call.arguments,
+              });
+            }
+
+            emitUsage();
+            bridge.handleEvent({ type: "done", stopReason: "toolUse" });
+            resume(
+              Effect.succeed({
+                kind: "handoff",
+                toolIds: heldCalls.map((c) => c.id),
+                lastStepIdx: turnCursors.lastStepIdx,
+              }),
+            );
+          };
+
+          const abortHandler = (): void => {
+            if (settled) return;
+            emitUsage();
+            cancelPromptOnce();
+            finish(Effect.interrupt);
+          };
+
+          if (fiberSignal.aborted || request.options?.signal?.aborted) {
+            abortHandler();
+
             return;
           }
-          emitUsage(outcome);
-          bridge.handleEvent({ type: "done", stopReason: outcome.stopReason });
-          finish(Effect.succeed({ kind: "completed" }));
-        })
-        .catch((err: unknown) => {
-          const procErr =
-            err instanceof AgyProcessError
-              ? err
-              : new AgyProcessError({
-                  message: err instanceof Error ? err.message : String(err),
-                  stderr: active.handle.getStderr(),
-                });
-          finish(Effect.fail(procErr));
+
+          if (request.options?.signal) {
+            request.options.signal.addEventListener("abort", abortHandler, { once: true });
+          }
+
+          active.handle.setExitListener((err) => {
+            if (settled) return;
+            emitUsage();
+            finish(Effect.fail(err));
+          });
+
+          active.handle.setUpdateListener((update) => {
+            if (settled) return;
+            const kind = update.sessionUpdate;
+
+            if (kind === "agent_message_chunk") {
+              const text = extractChunkText(update);
+
+              if (text) bridge.handleEvent({ type: "text_delta", text });
+            } else if (kind === "agent_thought_chunk") {
+              const thinking = extractChunkText(update);
+
+              if (thinking) bridge.handleEvent({ type: "thinking_delta", thinking });
+            } else if (kind === "usage_update") {
+              emitUsage();
+            }
+          });
+
+          active.handle.mcp.setOnToolCall((call) => {
+            if (settled) return;
+            heldCalls.push(call);
+
+            if (batchTimer) clearTimeout(batchTimer);
+            batchTimer = setTimeout(flushToolCalls, TOOL_BATCH_WINDOW_MS);
+          });
+
+          // Listeners are now attached — start prompt or resolve held tool calls!
+          if (mode === "handoff") {
+            incomingToolResults.forEach((result, idx) => {
+              const isLast = idx === incomingToolResults.length - 1;
+              active.handle.mcp.resolveToolCall(
+                result.toolCallId,
+                result.content,
+                result.isError,
+                isLast && toolUpdateDelta ? toolUpdateDelta : undefined,
+              );
+            });
+          } else if (pendingBlocks) {
+            promptPromise = active.handle.startPrompt(pendingBlocks);
+          }
+
+          const activePromise = promptPromise;
+
+          if (!activePromise) {
+            finish(Effect.fail(new AgyProcessError({ message: "Missing in-flight ACP prompt" })));
+
+            return;
+          }
+
+          void activePromise
+            .then((outcome) => {
+              if (settled) return;
+
+              const buffered = active.handle.mcp.drainBufferedToolCalls();
+
+              for (const call of buffered) {
+                heldCalls.push(call);
+              }
+
+              if (heldCalls.length > 0) {
+                flushToolCalls();
+
+                return;
+              }
+
+              if (active.handle.mcp.hasPendingToolCalls()) {
+                emitUsage();
+                finish(
+                  Effect.fail(
+                    new AgyProcessError({
+                      message: "ACP prompt ended with unresolved pending MCP tool calls",
+                      stderr: active.handle.getStderr(),
+                    }),
+                  ),
+                );
+
+                return;
+              }
+
+              const telemetry = readSessionTurnTelemetry(appDataDir, active.handle.sessionId, {
+                metaFloorIdx: active.metaFloorIdx,
+                lastStepIdx: turnCursors.lastStepIdx,
+                checkHiddenErrors: true,
+              });
+
+              if (telemetry?.hiddenError) {
+                emitUsage();
+                finish(
+                  Effect.fail(
+                    new AgyProcessError({
+                      message: telemetry.hiddenError.message,
+                      stderr: active.handle.getStderr(),
+                    }),
+                  ),
+                );
+
+                return;
+              }
+
+              emitUsage(outcome);
+              bridge.handleEvent({ type: "done", stopReason: outcome.stopReason });
+              finish(Effect.succeed({ kind: "completed", lastStepIdx: turnCursors.lastStepIdx }));
+            })
+            .catch((cause: unknown) => {
+              if (settled) return;
+              emitUsage();
+
+              const procErr =
+                cause instanceof AgyProcessError
+                  ? cause
+                  : new AgyProcessError({
+                      message: cause instanceof Error ? cause.message : String(cause),
+                      stderr: active.handle.getStderr(),
+                    });
+
+              finish(Effect.fail(procErr));
+            });
+
+          return Effect.sync(() => {
+            if (!settled) {
+              settled = true;
+              cleanupListeners();
+              emitUsage();
+              cancelPromptOnce();
+            }
+          });
+        }).pipe(Effect.tapError(() => retireActiveOnce()));
+
+        return result;
+      }).pipe(
+        Effect.onInterrupt(() =>
+          Effect.sync(cancelPromptOnce).pipe(Effect.andThen(retireActiveOnce())),
+        ),
+      );
+
+      const latestCursors = readSessionCursors(appDataDir, active.handle.sessionId);
+      const nextPrefixLength = resolved.messages.length + 1;
+      const nextHistoryHash = computeHistoryHash([...resolved.messages, bridge.getOutput()]);
+
+      if (episodeOutcome.kind === "handoff") {
+        yield* request.pool.park(sessionKey, {
+          ...active,
+          acknowledgedPrefixLength: nextPrefixLength,
+          acknowledgedHistoryHash: nextHistoryHash,
+          pendingToolCallIds: episodeOutcome.toolIds,
+          activePrompt: promptPromise,
+          toolDigests: nextToolDigests,
+          lastStepIdx: episodeOutcome.lastStepIdx,
         });
-    }).pipe(Effect.tapError(() => request.pool.retireInBackground(active)));
+      } else {
+        yield* request.pool.park(sessionKey, {
+          ...active,
+          acknowledgedPrefixLength: nextPrefixLength,
+          acknowledgedHistoryHash: nextHistoryHash,
+          pendingToolCallIds: [],
+          activePrompt: undefined,
+          toolDigests: nextToolDigests,
+          lastStepIdx: latestCursors.lastStepIdx,
+        });
+      }
 
-    const latestCursors = readSessionCursors(appDataDir, active.handle.sessionId);
-
-    if (episodeOutcome.kind === "handoff") {
-      yield* request.pool.park(sessionKey, {
-        ...active,
-        // Expect the assistant toolCall message + N toolResult messages on next call.
-        acknowledgedPrefixLength: resolved.messages.length + 1,
-        pendingToolCallIds: episodeOutcome.toolIds,
-        activePrompt: promptPromise,
-        toolDigests: nextToolDigests,
-        lastStepIdx: turnCursors.lastStepIdx,
+      yield* recordSpan({
+        name: "episode",
+        durationMs: Date.now() - startMs,
+        attributes: {
+          mode,
+          model: request.model.id,
+          agyModel: active.currentAgyModelId,
+          outcome: episodeOutcome.kind,
+        },
       });
-    } else {
-      yield* request.pool.park(sessionKey, {
-        ...active,
-        acknowledgedPrefixLength: resolved.messages.length,
-        pendingToolCallIds: [],
-        activePrompt: undefined,
-        toolDigests: nextToolDigests,
-        lastStepIdx: latestCursors.lastStepIdx,
-      });
-    }
-
-    yield* recordSpan({
-      name: "episode",
-      durationMs: Date.now() - startMs,
-      attributes: {
-        mode,
-        model: request.model.id,
-        agyModel: active.currentAgyModelId,
-        outcome: episodeOutcome.kind,
-      },
-    });
-  });
+    }),
+  );
 }

@@ -8,13 +8,9 @@
  * is loaded lazily on the first model call.
  */
 
-import {
-  type Api,
-  type AssistantMessageEventStream,
-  createAssistantMessageEventStream,
-  type Model,
-} from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import * as piAi from "@earendil-works/pi-ai";
+import type { Api, AssistantMessageEventStream, Model } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   createModelRefresh,
   defaultFallbackModels,
@@ -28,6 +24,25 @@ import { endStreamWithError } from "./src/terminal-event.ts";
 
 export const PROVIDER_ID = "pi-agy-cli";
 
+export interface SessionResourceCleanupHost {
+  readonly registerSessionResourceCleanup?: (cleanup: (sessionId?: string) => void) => () => void;
+}
+
+export function attachSessionResourceCleanup(
+  host: SessionResourceCleanupHost,
+  cleanup: (sessionId?: string) => void,
+): (() => void) | undefined {
+  const register = host.registerSessionResourceCleanup;
+
+  if (!register) return undefined;
+
+  try {
+    return register(cleanup);
+  } catch {
+    return undefined;
+  }
+}
+
 const piModel = (model: ProviderModel): Model<Api> => ({
   ...model,
   api: PROVIDER_ID,
@@ -36,14 +51,66 @@ const piModel = (model: ProviderModel): Model<Api> => ({
 });
 
 let runtimePromise: Promise<ProviderRuntime> | undefined;
+let pendingShutdown: Promise<void> | undefined;
+let unregisterSessionCleanup: (() => void) | undefined;
 
 async function loadRuntime(): Promise<ProviderRuntime> {
   if (!runtimePromise) {
-    runtimePromise = import("./src/provider-runtime.ts").then((m) =>
+    const created = import("./src/provider-runtime.ts").then((m) =>
       m.createProviderRuntime(resolveProviderSettings()),
     );
+
+    runtimePromise = created;
+
+    void created.catch(() => {
+      if (runtimePromise === created) {
+        runtimePromise = undefined;
+      }
+    });
   }
+
   return runtimePromise;
+}
+
+async function shutdownRuntime(): Promise<void> {
+  const current = runtimePromise;
+  runtimePromise = undefined;
+
+  if (!current) {
+    await pendingShutdown;
+
+    return;
+  }
+
+  const priorShutdown = pendingShutdown;
+
+  const op = (async () => {
+    await priorShutdown;
+    const rt = await current.catch(() => undefined);
+    await rt?.shutdown();
+  })();
+
+  pendingShutdown = op;
+
+  try {
+    await op;
+  } finally {
+    if (pendingShutdown === op) {
+      pendingShutdown = undefined;
+    }
+  }
+}
+
+async function retireSessionIfLoaded(sessionKey: string | undefined): Promise<void> {
+  const current = runtimePromise;
+
+  if (!current || !sessionKey) return;
+  const rt = await current.catch(() => undefined);
+  await rt?.retireSession(sessionKey);
+}
+
+function getSessionKey(ctx: ExtensionContext): string {
+  return ctx.sessionManager?.getSessionId?.() || "default";
 }
 
 function failStream(
@@ -62,12 +129,19 @@ function failStream(
 
 export default function (pi: ExtensionAPI): void {
   const probe = () => import("./src/model-probe.ts");
+
   const refreshModels = createModelRefresh({
     models: async (signal) => (await probe()).probeAccountModels(signal),
   });
 
   // Fallback until pi's startup model refresh replaces it with the account's families.
   const models = defaultFallbackModels().map(piModel);
+
+  unregisterSessionCleanup?.();
+  unregisterSessionCleanup = attachSessionResourceCleanup(piAi, (sessionId) => {
+    if (sessionId) void retireSessionIfLoaded(sessionId);
+    else void shutdownRuntime();
+  });
 
   pi.registerCommand("pi-agy-cli-status", {
     description: "Show Antigravity CLI (agy) availability and auth status",
@@ -81,6 +155,7 @@ export default function (pi: ExtensionAPI): void {
     if (ctx.model?.provider === PROVIDER_ID) {
       return { action: "stop" };
     }
+
     return undefined;
   });
 
@@ -92,7 +167,28 @@ export default function (pi: ExtensionAPI): void {
     ) {
       return { cancel: true };
     }
+
     return undefined;
+  });
+
+  pi.on("session_shutdown", async () => {
+    await shutdownRuntime();
+  });
+
+  pi.on("session_start", async (_event, ctx) => {
+    await retireSessionIfLoaded(getSessionKey(ctx));
+  });
+
+  pi.on("model_select", async (_event, ctx) => {
+    await retireSessionIfLoaded(getSessionKey(ctx));
+  });
+
+  pi.on("session_tree", async (_event, ctx) => {
+    await retireSessionIfLoaded(getSessionKey(ctx));
+  });
+
+  pi.on("session_compact", async (_event, ctx) => {
+    await retireSessionIfLoaded(getSessionKey(ctx));
   });
 
   pi.registerProvider(PROVIDER_ID, {
@@ -102,10 +198,11 @@ export default function (pi: ExtensionAPI): void {
     models,
     refreshModels: async (context) => (await refreshModels(context.signal)).map(piModel),
     streamSimple: (model, context, options) => {
-      const stream = createAssistantMessageEventStream();
+      const stream = piAi.createAssistantMessageEventStream();
       void loadRuntime()
         .then((runtime) => runtime.startEpisode(stream, model, context, options))
-        .catch((err: unknown) => failStream(stream, model, err));
+        .catch((cause: unknown) => failStream(stream, model, cause));
+
       return stream;
     },
   });

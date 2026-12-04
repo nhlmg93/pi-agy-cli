@@ -12,7 +12,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import type { Tool, ToolCall } from "@earendil-works/pi-ai";
-import { Effect, Scope } from "effect";
+import { Effect, Option, Schema, Scope } from "effect";
 import { AgyProcessError } from "./errors.ts";
 import {
   compactMcpToolDefinition,
@@ -27,6 +27,45 @@ import {
 const MAX_MCP_BODY_BYTES = 8 * 1024 * 1024;
 const SSE_KEEPALIVE_MS = 15_000;
 const DEFAULT_RELAY_AFTER_MS = 85_000;
+
+const McpJsonRpcIdSchema = Schema.Union([Schema.String, Schema.Number, Schema.Null]);
+
+type McpJsonRpcId = Schema.Schema.Type<typeof McpJsonRpcIdSchema>;
+
+const McpRequestEnvelopeSchema = Schema.fromJsonString(
+  Schema.Struct({
+    method: Schema.optional(Schema.String),
+    id: Schema.optional(McpJsonRpcIdSchema),
+    params: Schema.optional(Schema.JsonObject),
+  }),
+);
+
+const ToolsCallParamsSchema = Schema.Struct({
+  name: Schema.optional(Schema.String),
+  arguments: Schema.optional(Schema.Json),
+});
+
+const AwaitResultArgsSchema = Schema.Struct({
+  call_id: Schema.optional(Schema.String),
+});
+
+const CallToolArgsSchema = Schema.Struct({
+  name: Schema.optional(Schema.String),
+  arguments: Schema.optional(Schema.Json),
+});
+
+const SchemaWithPropertiesSchema = Schema.fromJsonString(
+  Schema.Struct({
+    properties: Schema.JsonObject,
+  }),
+);
+
+const decodeMcpRequestEnvelope = Schema.decodeUnknownOption(McpRequestEnvelopeSchema);
+const decodeToolsCallParams = Schema.decodeUnknownOption(ToolsCallParamsSchema);
+const decodeAwaitResultArgs = Schema.decodeUnknownOption(AwaitResultArgsSchema);
+const decodeCallToolArgs = Schema.decodeUnknownOption(CallToolArgsSchema);
+const decodeSchemaWithProperties = Schema.decodeUnknownOption(SchemaWithPropertiesSchema);
+const isString = Schema.is(Schema.String);
 
 export type McpContentBlock =
   | { readonly type: "text"; readonly text: string }
@@ -57,14 +96,56 @@ export interface LoopbackMcpServer {
   ) => boolean;
   readonly hasPendingToolCalls: () => boolean;
   readonly pendingToolCallIds: () => readonly string[];
+  /** True when `agy` called a tool while no episode callback was attached. */
+  readonly hasBufferedToolCalls: () => boolean;
+  /** Removes and returns tool calls received while no episode callback was attached. */
+  readonly drainBufferedToolCalls: () => readonly HeldToolCall[];
   readonly unref: () => void;
   readonly ref: () => void;
   readonly close: () => Promise<void>;
 }
 
+interface McpHttpErrorBody {
+  readonly error: string;
+}
+
+interface McpInitializeResult {
+  readonly protocolVersion: string;
+  readonly capabilities: {
+    readonly tools: {
+      readonly listChanged: boolean;
+    };
+  };
+  readonly serverInfo: {
+    readonly name: string;
+    readonly version: string;
+  };
+}
+
+interface McpToolsListResult {
+  readonly tools: readonly McpToolEntry[];
+}
+
+interface McpToolCallResult {
+  readonly content: readonly McpContentBlock[];
+  readonly isError: boolean;
+}
+
+interface McpEmptyResult {
+  readonly _unused?: never;
+}
+
+interface McpJsonRpcResponseBody {
+  readonly jsonrpc: "2.0";
+  readonly id: McpJsonRpcId | undefined;
+  readonly result: McpInitializeResult | McpToolsListResult | McpToolCallResult | McpEmptyResult;
+}
+
+type McpHttpResponseBody = McpHttpErrorBody | McpJsonRpcResponseBody;
+
 interface ActiveHttpWaiter {
   readonly res: ServerResponse;
-  readonly jsonRpcId: unknown;
+  readonly jsonRpcId: McpJsonRpcId | undefined;
   readonly useSse: boolean;
   keepaliveTimer?: ReturnType<typeof setInterval>;
   relayTimer?: ReturnType<typeof setTimeout>;
@@ -116,19 +197,25 @@ const BUILTIN_BRIDGE_TOOLS: readonly McpToolEntry[] = [
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const contentLength = Number.parseInt(req.headers["content-length"] ?? "", 10);
+
     if (Number.isFinite(contentLength) && contentLength > MAX_MCP_BODY_BYTES) {
       reject(new Error("BODY_TOO_LARGE"));
+
       return;
     }
+
     let bytes = 0;
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => {
       bytes += chunk.length;
+
       if (bytes > MAX_MCP_BODY_BYTES) {
         req.destroy();
         reject(new Error("BODY_TOO_LARGE"));
+
         return;
       }
+
       chunks.push(chunk);
     });
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
@@ -136,7 +223,7 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function writeJson(res: ServerResponse, status: number, body: unknown): void {
+function writeJson(res: ServerResponse, status: number, body: McpHttpResponseBody): void {
   if (res.writableEnded || res.destroyed) return;
   res.writeHead(status, { "content-type": "application/json", connection: "close" });
   res.end(JSON.stringify(body));
@@ -147,36 +234,43 @@ function stopWaiterTimers(waiter: ActiveHttpWaiter): void {
     clearInterval(waiter.keepaliveTimer);
     waiter.keepaliveTimer = undefined;
   }
+
   if (waiter.relayTimer) {
     clearTimeout(waiter.relayTimer);
     waiter.relayTimer = undefined;
   }
 }
 
-function deliverWaiterPayload(waiter: ActiveHttpWaiter, payload: unknown): boolean {
+function deliverWaiterPayload(waiter: ActiveHttpWaiter, payload: McpJsonRpcResponseBody): boolean {
   stopWaiterTimers(waiter);
   const { res } = waiter;
+
   if (res.writableEnded || res.destroyed) return false;
+
   if (waiter.useSse) {
     res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
     res.end();
   } else {
     writeJson(res, 200, payload);
   }
+
   return true;
 }
 
-function extractDeclaredProperties(schema: unknown): ReadonlySet<string> {
-  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return new Set();
-  const props = (schema as Record<string, unknown>).properties;
-  if (!props || typeof props !== "object" || Array.isArray(props)) return new Set();
-  return new Set(Object.keys(props));
+function extractDeclaredProperties(schema: Tool["parameters"]): ReadonlySet<string> {
+  const decoded = decodeSchemaWithProperties(JSON.stringify(schema));
+
+  if (Option.isNone(decoded)) return new Set();
+
+  return new Set(Object.keys(decoded.value.properties));
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
+
   if (bufA.length !== bufB.length) return false;
+
   return timingSafeEqual(bufA, bufB);
 }
 
@@ -184,15 +278,16 @@ function normalizeContentBlocks(
   content: string | readonly McpContentBlock[],
   suffix?: string,
 ): readonly McpContentBlock[] {
-  const blocks: McpContentBlock[] =
-    typeof content === "string"
-      ? [{ type: "text", text: content }]
-      : content.length > 0
-        ? [...content]
-        : [{ type: "text", text: "" }];
+  const blocks: McpContentBlock[] = isString(content)
+    ? [{ type: "text", text: content }]
+    : content.length > 0
+      ? [...content]
+      : [{ type: "text", text: "" }];
+
   if (suffix) {
     blocks.push({ type: "text", text: suffix });
   }
+
   return blocks;
 }
 
@@ -213,16 +308,18 @@ export function startLoopbackMcpServer(
       let onToolCall: ((call: HeldToolCall) => void) | undefined;
       let callSeq = 1;
       const records = new Map<string, PendingCallRecord>();
+      const bufferedToolCalls: HeldToolCall[] = [];
       const openSockets = new Set<Socket>();
 
       const attachWaiter = (
         record: PendingCallRecord,
         req: IncomingMessage,
         res: ServerResponse,
-        jsonRpcId: unknown,
+        jsonRpcId: McpJsonRpcId | undefined,
       ): void => {
         const accept = String(req.headers.accept ?? "");
         const useSse = accept.includes("text/event-stream");
+
         if (useSse) {
           res.writeHead(200, {
             "content-type": "text/event-stream",
@@ -233,6 +330,7 @@ export function startLoopbackMcpServer(
         }
 
         const waiter: ActiveHttpWaiter = { res, jsonRpcId, useSse };
+
         if (useSse) {
           waiter.keepaliveTimer = setInterval(() => {
             if (!res.writableEnded && !res.destroyed) {
@@ -266,6 +364,7 @@ export function startLoopbackMcpServer(
         record.waiter = waiter;
         res.once("close", () => {
           stopWaiterTimers(waiter);
+
           if (record.waiter === waiter) {
             record.waiter = undefined;
           }
@@ -275,37 +374,43 @@ export function startLoopbackMcpServer(
       const server: Server = createServer((req, res) => {
         if (req.url !== mcpPath) {
           writeJson(res, 404, { error: "not found" });
+
           return;
         }
 
-        const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+        const authHeader = req.headers.authorization ?? "";
+
         if (!constantTimeEquals(authHeader, expectedAuth)) {
           writeJson(res, 401, { error: "unauthorized" });
+
           return;
         }
 
         if (req.method === "DELETE") {
           res.writeHead(200, { connection: "close" });
           res.end();
+
           return;
         }
 
         if (req.method !== "POST") {
           writeJson(res, 405, { error: "method not allowed" });
+
           return;
         }
 
         void readBody(req)
           .then((raw) => {
-            let msg: Record<string, unknown>;
-            try {
-              msg = JSON.parse(raw) as Record<string, unknown>;
-            } catch {
+            const decodedEnvelope = decodeMcpRequestEnvelope(raw);
+
+            if (Option.isNone(decodedEnvelope)) {
               writeJson(res, 400, { error: "invalid json" });
+
               return;
             }
 
-            const method = typeof msg.method === "string" ? msg.method : "";
+            const msg = decodedEnvelope.value;
+            const method = msg.method ?? "";
             const id = msg.id;
 
             if (method === "initialize") {
@@ -318,12 +423,14 @@ export function startLoopbackMcpServer(
                   serverInfo: { name: PI_MCP_SERVER_NAME, version: "0.2.0" },
                 },
               });
+
               return;
             }
 
             if (method.startsWith("notifications/")) {
               res.writeHead(202, { connection: "close" });
               res.end();
+
               return;
             }
 
@@ -332,35 +439,45 @@ export function startLoopbackMcpServer(
                 ...currentTools.map((tool) => compactMcpToolDefinition(tool).entry),
                 ...BUILTIN_BRIDGE_TOOLS,
               ];
+
               writeJson(res, 200, { jsonrpc: "2.0", id, result: { tools } });
+
               return;
             }
 
             if (method === "tools/call") {
-              const params = (msg.params ?? {}) as Record<string, unknown>;
-              const rawName = typeof params.name === "string" ? params.name : "";
+              const decodedParams = decodeToolsCallParams(msg.params);
+              const params = Option.isSome(decodedParams) ? decodedParams.value : {};
+              const rawName = params.name ?? "";
 
               // Handle long-running tool relay polling internally without bothering Pi.
               if (rawName === PI_AWAIT_RESULT_TOOL) {
-                const rawArgs =
-                  params.arguments && typeof params.arguments === "object"
-                    ? (params.arguments as Record<string, unknown>)
-                    : {};
-                const targetCallId = typeof rawArgs.call_id === "string" ? rawArgs.call_id : "";
+                const decodedAwaitArgs = decodeAwaitResultArgs(params.arguments);
+
+                const targetCallId = Option.isSome(decodedAwaitArgs)
+                  ? (decodedAwaitArgs.value.call_id ?? "")
+                  : "";
+
                 const record = records.get(targetCallId);
+
                 if (!record) {
                   writeJson(res, 200, {
                     jsonrpc: "2.0",
                     id,
                     result: {
                       content: [
-                        { type: "text", text: `Unknown or already delivered call_id: ${targetCallId}` },
+                        {
+                          type: "text",
+                          text: `Unknown or already delivered call_id: ${targetCallId}`,
+                        },
                       ],
                       isError: true,
                     },
                   });
+
                   return;
                 }
+
                 if (record.bufferedResult) {
                   const delivered = record.bufferedResult;
                   records.delete(targetCallId);
@@ -372,38 +489,51 @@ export function startLoopbackMcpServer(
                       isError: delivered.isError,
                     },
                   });
+
                   return;
                 }
+
                 if (record.waiter) {
                   writeJson(res, 200, {
                     jsonrpc: "2.0",
                     id,
                     result: {
                       content: [
-                        { type: "text", text: `call_id ${targetCallId} already has an active waiter.` },
+                        {
+                          type: "text",
+                          text: `call_id ${targetCallId} already has an active waiter.`,
+                        },
                       ],
                       isError: true,
                     },
                   });
+
                   return;
                 }
+
                 attachWaiter(record, req, res, id);
+
                 return;
               }
 
               // Unwrap dynamic tool escape hatch `pi_call_tool`.
               let targetName = rawName;
               let targetRawArgs = params.arguments;
+
               if (rawName === PI_CALL_TOOL_NAME) {
-                const wrapperArgs =
-                  params.arguments && typeof params.arguments === "object"
-                    ? (params.arguments as Record<string, unknown>)
-                    : {};
-                targetName = typeof wrapperArgs.name === "string" ? wrapperArgs.name : "";
-                targetRawArgs = wrapperArgs.arguments ?? {};
+                const decodedWrapperArgs = decodeCallToolArgs(params.arguments);
+
+                if (Option.isSome(decodedWrapperArgs)) {
+                  targetName = decodedWrapperArgs.value.name ?? "";
+                  targetRawArgs = decodedWrapperArgs.value.arguments;
+                } else {
+                  targetName = "";
+                  targetRawArgs = undefined;
+                }
               }
 
               const toolDef = currentTools.find((t) => t.name === targetName);
+
               if (!toolDef) {
                 writeJson(res, 200, {
                   jsonrpc: "2.0",
@@ -413,6 +543,7 @@ export function startLoopbackMcpServer(
                     isError: true,
                   },
                 });
+
                 return;
               }
 
@@ -420,34 +551,27 @@ export function startLoopbackMcpServer(
               const args = sanitizeToolArguments(targetRawArgs, declaredProps);
               const callId = `pi-mcp-${callSeq++}`;
 
-              if (!onToolCall) {
-                writeJson(res, 200, {
-                  jsonrpc: "2.0",
-                  id,
-                  result: {
-                    content: [{ type: "text", text: "No active episode to execute tool call." }],
-                    isError: true,
-                  },
-                });
-                return;
-              }
-
               const record: PendingCallRecord = {
                 callId,
                 toolName: targetName,
                 awaitingPiResult: true,
               };
+
               records.set(callId, record);
               attachWaiter(record, req, res, id);
-              onToolCall({ id: callId, name: targetName, arguments: args });
+              const call: HeldToolCall = { id: callId, name: targetName, arguments: args };
+
+              if (onToolCall) onToolCall(call);
+              else bufferedToolCalls.push(call);
+
               return;
             }
 
             writeJson(res, 200, { jsonrpc: "2.0", id, result: {} });
           })
-          .catch((err: unknown) => {
+          .catch((cause: unknown) => {
             if (!res.writableEnded && !res.destroyed) {
-              if (err instanceof Error && err.message === "BODY_TOO_LARGE") {
+              if (cause instanceof Error && cause.message === "BODY_TOO_LARGE") {
                 writeJson(res, 413, { error: "payload too large" });
               } else {
                 res.writeHead(500, { connection: "close" });
@@ -471,15 +595,20 @@ export function startLoopbackMcpServer(
 
       server.listen(0, "127.0.0.1", () => {
         const addr = server.address();
-        if (!addr || typeof addr === "string") {
+
+        if (!addr || isString(addr)) {
           server.close();
           resume(Effect.fail(new AgyProcessError({ message: "Failed to bind loopback MCP port" })));
+
           return;
         }
+
         const url = `http://127.0.0.1:${addr.port}${mcpPath}`;
 
         const close = (): Promise<void> =>
           new Promise((resolveClose) => {
+            bufferedToolCalls.length = 0;
+
             for (const record of records.values()) {
               if (record.waiter) {
                 deliverWaiterPayload(record.waiter, {
@@ -493,10 +622,13 @@ export function startLoopbackMcpServer(
                 record.waiter = undefined;
               }
             }
+
             records.clear();
+
             for (const socket of openSockets) {
               socket.destroy();
             }
+
             openSockets.clear();
             server.close(() => resolveClose());
           });
@@ -515,16 +647,32 @@ export function startLoopbackMcpServer(
             },
             getAdvertisedToolNames: () => {
               const names = new Set<string>([PI_AWAIT_RESULT_TOOL, PI_CALL_TOOL_NAME]);
+
               for (const tool of currentTools) {
                 names.add(tool.name);
               }
+
               return names;
             },
             setOnToolCall: (cb) => {
               onToolCall = cb;
+
+              if (!cb || bufferedToolCalls.length === 0) return;
+              const pending = bufferedToolCalls.splice(0);
+
+              for (let i = 0; i < pending.length; i++) {
+                if (onToolCall !== cb) {
+                  bufferedToolCalls.unshift(...pending.slice(i));
+
+                  break;
+                }
+
+                cb(pending[i]);
+              }
             },
             resolveToolCall: (callId, content, isError = false, suffix) => {
               const record = records.get(callId);
+
               if (!record || !record.awaitingPiResult) return false;
               record.awaitingPiResult = false;
               const blocks = normalizeContentBlocks(content, suffix);
@@ -533,6 +681,7 @@ export function startLoopbackMcpServer(
                 const waiter = record.waiter;
                 record.waiter = undefined;
                 records.delete(callId);
+
                 return deliverWaiterPayload(waiter, {
                   jsonrpc: "2.0",
                   id: waiter.jsonRpcId,
@@ -545,21 +694,27 @@ export function startLoopbackMcpServer(
 
               // Relayed call: hold result until agy polls `pi_await_result`.
               record.bufferedResult = { content: blocks, isError };
+
               return true;
             },
             hasPendingToolCalls: () => {
               for (const record of records.values()) {
                 if (record.awaitingPiResult) return true;
               }
+
               return false;
             },
             pendingToolCallIds: () => {
               const ids: string[] = [];
+
               for (const record of records.values()) {
                 if (record.awaitingPiResult) ids.push(record.callId);
               }
+
               return ids;
             },
+            hasBufferedToolCalls: () => bufferedToolCalls.length > 0,
+            drainBufferedToolCalls: () => bufferedToolCalls.splice(0),
             unref: () => {
               server.unref();
             },

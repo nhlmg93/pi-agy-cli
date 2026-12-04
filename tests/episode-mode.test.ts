@@ -69,4 +69,30 @@ describe("episode-mode", () => {
       }),
     ).toBe("spawn");
   });
+
+  it("selects handoff when matching tool results fit within the handoff limit", () => {
+    expect(
+      decideEpisodeMode({
+        hasParkedProcess: true,
+        signatureMatches: true,
+        prefixMatches: true,
+        pendingToolCallIds: ["tc-1", "tc-2"],
+        incomingToolResultIds: ["tc-1", "tc-2"],
+        handoffResultsWithinLimit: true,
+      }),
+    ).toBe("handoff");
+  });
+
+  it("forces spawn when matching tool results exceed the handoff limit", () => {
+    expect(
+      decideEpisodeMode({
+        hasParkedProcess: true,
+        signatureMatches: true,
+        prefixMatches: true,
+        pendingToolCallIds: ["tc-1", "tc-2"],
+        incomingToolResultIds: ["tc-1", "tc-2"],
+        handoffResultsWithinLimit: false,
+      }),
+    ).toBe("spawn");
+  });
 });

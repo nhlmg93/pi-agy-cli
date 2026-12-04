@@ -18,6 +18,18 @@
  *   die             writes to stderr and exits with code 3
  *   failturn        returns a JSON-RPC error on session/prompt
  *   hang            never resolves session/prompt (for abort/cancel testing)
+ *   staggered:<delayMs>:<a>,<b>
+ *                   fires tools/call for each tool, spacing starts by delayMs, then
+ *                   streams "TOOL-DONE <results joined by |>"
+ *   premature-end:<name>
+ *                   fires tools/call without awaiting it and ends the turn after 10 ms
+ *   partial-hang    streams a thought, text, and usage_update, then never resolves
+ *   partial-fail    streams a thought, text, and usage_update, then returns a JSON-RPC error
+ *
+ * Optional env hooks:
+ *   AGY_STUB_PID_FILE      appends this process pid on start
+ *   AGY_STUB_MCP_URL_FILE  appends the loopback MCP url on session/new
+ *   AGY_STUB_CANCEL_FILE   appends the sessionId on session/cancel
  */
 
 const fs = require("node:fs");
@@ -55,17 +67,22 @@ function postMcp(method, params) {
   return new Promise((resolve, reject) => {
     if (!mcpConfig || !mcpConfig.url) {
       reject(new Error("No MCP server configured"));
+
       return;
     }
+
     const url = new URL(mcpConfig.url);
     const body = JSON.stringify({ jsonrpc: "2.0", id: mcpReqSeq++, method, params });
+
     const headers = {
       "content-type": "application/json",
       "content-length": Buffer.byteLength(body),
     };
+
     for (const h of mcpConfig.headers || []) {
       headers[h.name] = h.value;
     }
+
     const req = http.request(
       {
         hostname: url.hostname,
@@ -88,6 +105,7 @@ function postMcp(method, params) {
         });
       },
     );
+
     req.on("error", reject);
     req.write(body);
     req.end();
@@ -116,20 +134,41 @@ function sendPermissionRequest(sessionId, toolName) {
 
 function extractPromptText(promptBlocks) {
   if (!Array.isArray(promptBlocks)) return "";
+
   const full = promptBlocks
-    .map((b) => (b && b.type === "text" && typeof b.text === "string" ? b.text : ""))
+    .map((b) =>
+      b && b.type === "text" && Object.prototype.toString.call(b.text) === "[object String]"
+        ? b.text
+        : "",
+    )
     .join("\n");
+
   const idx = full.lastIndexOf("USER:\n");
+
   return idx >= 0 ? full.slice(idx + 6) : full;
 }
 
 const SESSION_ID = "stub-session-1";
 
+function sendUpdate(sessionUpdate, text) {
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: SESSION_ID,
+      update: { sessionUpdate, content: { type: "text", text } },
+    },
+  });
+}
+
 const rl = readline.createInterface({ input: process.stdin });
+
 rl.on("line", (line) => {
   const trimmed = line.trim();
+
   if (!trimmed) return;
   let msg;
+
   try {
     msg = JSON.parse(trimmed);
   } catch {
@@ -141,6 +180,7 @@ rl.on("line", (line) => {
     const resolver = pendingClientRequests.get(msg.id);
     pendingClientRequests.delete(msg.id);
     resolver(msg.result);
+
     return;
   }
 
@@ -154,17 +194,25 @@ rl.on("line", (line) => {
         agentInfo: { name: "Antigravity ACP Stub", version: "0.1.0" },
       },
     });
+
     return;
   }
 
   if (msg.method === "session/new") {
     const servers = msg.params?.mcpServers;
+
     if (Array.isArray(servers) && servers.length > 0) {
       mcpConfig = servers[0];
+
+      if (mcpConfig?.url && process.env.AGY_STUB_MCP_URL_FILE) {
+        fs.appendFileSync(process.env.AGY_STUB_MCP_URL_FILE, `${mcpConfig.url}\n`);
+      }
+
       void postMcp("initialize", { protocolVersion: "2025-03-26", capabilities: {} }).then(() =>
         postMcp("tools/list", {}),
       );
     }
+
     send({
       jsonrpc: "2.0",
       id: msg.id,
@@ -173,21 +221,128 @@ rl.on("line", (line) => {
         models: { currentModelId: "gemini-4-neon-high", availableModels: [] },
       },
     });
+
     return;
   }
 
   if (msg.method === "session/set_model" || msg.method === "session/set_config_option") {
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
+
     return;
   }
 
   if (msg.method === "session/cancel") {
+    if (process.env.AGY_STUB_CANCEL_FILE) {
+      fs.appendFileSync(
+        process.env.AGY_STUB_CANCEL_FILE,
+        `${msg.params?.sessionId ?? SESSION_ID}\n`,
+      );
+    }
+
     return;
   }
 
   if (msg.method === "session/prompt") {
     const text = extractPromptText(msg.params?.prompt);
     const reqId = msg.id;
+
+    if (text.includes("partial-hang") || text.includes("partial-fail")) {
+      const failing = text.includes("partial-fail");
+      sendUpdate("agent_thought_chunk", "PARTIAL-THOUGHT");
+      sendUpdate("agent_message_chunk", failing ? "PARTIAL-BEFORE-ERROR" : "PARTIAL-BEFORE-ABORT");
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: SESSION_ID,
+          update: { sessionUpdate: "usage_update", used: failing ? 55 : 42, size: 200000 },
+        },
+      });
+
+      if (failing) {
+        send({
+          jsonrpc: "2.0",
+          id: reqId,
+          error: { code: -32000, message: "stub partial failure" },
+        });
+      }
+
+      return;
+    }
+
+    const staggeredMatch = text.match(/staggered:(\d+):([a-zA-Z0-9_,-]+)/);
+
+    if (staggeredMatch) {
+      const delayMs = Number.parseInt(staggeredMatch[1], 10);
+      const names = staggeredMatch[2].split(",").filter(Boolean);
+
+      const callTool = (name) =>
+        postMcp("tools/call", {
+          name,
+          arguments: { path: "README.md", toolSummary: `Call ${name}` },
+        });
+
+      const calls = names.map((name, i) =>
+        i === 0
+          ? callTool(name)
+          : new Promise((resolve, reject) => {
+              setTimeout(() => {
+                callTool(name).then(resolve, reject);
+              }, i * delayMs);
+            }),
+      );
+
+      void Promise.all(calls).then((responses) => {
+        const joined = responses.map((r) => r?.result?.content?.[0]?.text ?? "").join("|");
+        sendUpdate("agent_message_chunk", `TOOL-DONE ${joined}`);
+        send({
+          jsonrpc: "2.0",
+          id: reqId,
+          result: {
+            stopReason: "end_turn",
+            usage: {
+              inputTokens: 20,
+              outputTokens: 5,
+              cachedReadTokens: 10,
+              cachedWriteTokens: 0,
+              thoughtTokens: 0,
+              totalTokens: 25,
+            },
+          },
+        });
+      });
+
+      return;
+    }
+
+    const prematureMatch = text.match(/premature-end:([a-zA-Z0-9_-]+)/);
+
+    if (prematureMatch) {
+      const name = prematureMatch[1];
+      postMcp("tools/call", {
+        name,
+        arguments: { path: "README.md", toolSummary: `Call ${name}` },
+      }).catch(() => {});
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          id: reqId,
+          result: {
+            stopReason: "end_turn",
+            usage: {
+              inputTokens: 10,
+              outputTokens: 1,
+              cachedReadTokens: 0,
+              cachedWriteTokens: 0,
+              thoughtTokens: 0,
+              totalTokens: 11,
+            },
+          },
+        });
+      }, 10);
+
+      return;
+    }
 
     if (text.includes("die")) {
       process.stderr.write("stub fatal error\n");
@@ -206,6 +361,7 @@ rl.on("line", (line) => {
           },
         },
       });
+
       return;
     }
 
@@ -215,6 +371,7 @@ rl.on("line", (line) => {
         id: reqId,
         error: { code: -32000, message: "stub turn failed" },
       });
+
       return;
     }
 
@@ -249,11 +406,13 @@ rl.on("line", (line) => {
           },
         });
       });
+
       return;
     }
 
     const toolsMatch = text.match(/tools:([a-zA-Z0-9_,-]+)/);
     const toolMatch = !toolsMatch && text.match(/tool:([a-zA-Z0-9_-]+)/);
+
     if (toolsMatch || toolMatch) {
       const names = toolsMatch ? toolsMatch[1].split(",").filter(Boolean) : [toolMatch[1]];
       void Promise.all(
@@ -292,6 +451,7 @@ rl.on("line", (line) => {
           },
         });
       });
+
       return;
     }
 

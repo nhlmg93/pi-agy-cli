@@ -24,9 +24,14 @@ describe("account-models", () => {
   });
 
   it("maps an AgyModelEntry to a ProviderModel with zero subscription cost", () => {
-    const model = toProviderModel({ id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" });
-    expect(model.id).toBe("gemini-4-neon-high");
-    expect(model.name).toBe("Gemini 4 Neon (High)");
+    const model = toProviderModel({
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      variants: { high: "gemini-4-neon-high" },
+    });
+
+    expect(model.id).toBe("gemini-4-neon");
+    expect(model.name).toBe("Gemini 4 Neon");
     expect(model.reasoning).toBe(true);
     expect(model.input).toEqual(["text", "image"]);
     expect(model.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
@@ -36,12 +41,14 @@ describe("account-models", () => {
     const refreshWithModels = createModelRefresh({
       models: async () => [{ id: "m1", name: "Model 1" }],
     });
+
     const discovered = await refreshWithModels();
     expect(discovered.map((m) => m.id)).toEqual(["m1"]);
 
     const refreshEmpty = createModelRefresh({
       models: async () => [],
     });
+
     const fallback = await refreshEmpty();
     expect(fallback).toEqual(defaultFallbackModels());
   });

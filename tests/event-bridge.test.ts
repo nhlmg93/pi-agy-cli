@@ -41,6 +41,7 @@ describe("event-bridge", () => {
     bridge.handleEvent({ type: "done", stopReason: "toolUse" });
 
     const events: string[] = [];
+
     for await (const event of stream) {
       events.push(event.type);
     }
@@ -60,6 +61,7 @@ describe("event-bridge", () => {
     ]);
 
     const output = bridge.getOutput();
+    expect(bridge.isTerminated()).toBe(true);
     expect(output.stopReason).toBe("toolUse");
     expect(output.usage.totalTokens).toBe(15);
     expect(output.content).toEqual([
@@ -69,13 +71,19 @@ describe("event-bridge", () => {
     ]);
   });
 
-  it("emits terminal error event via endStreamWithError", async () => {
+  it("ignores further deltas after stream termination", async () => {
     const stream = createAssistantMessageEventStream();
     const bridge = createEventBridge(stream, TEST_MODEL);
 
+    expect(bridge.isTerminated()).toBe(false);
     endStreamWithError(stream, bridge.getOutput(), "error", "boom");
+    expect(bridge.isTerminated()).toBe(true);
+
+    bridge.handleEvent({ type: "text_delta", text: "ignored" });
+    bridge.handleEvent({ type: "done", stopReason: "stop" });
 
     const received = [];
+
     for await (const event of stream) {
       received.push(event);
     }

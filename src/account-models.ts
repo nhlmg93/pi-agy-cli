@@ -44,6 +44,7 @@ const CONTEXT_WINDOWS: readonly (readonly [prefix: string, tokens: number])[] = 
   ["claude-", 1_000_000],
   ["gpt-oss-", 131_072],
 ];
+
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 
 const VARIANT_PATTERN = /^(.+)-(low|medium|high|xhigh)$/;
@@ -51,49 +52,75 @@ const VARIANT_NAME_PATTERN = /^(.+?)\s*\((low|medium|high|xhigh)\)$/i;
 
 export function parseAgyModelsOutput(stdout: string): readonly AgyModelEntry[] {
   const entries: AgyModelEntry[] = [];
+
   for (const rawLine of stdout.split("\n")) {
     const line = rawLine.trim();
+
     if (!line || line.startsWith("Fetching ")) continue;
     const [id, ...rest] = line.split("\t");
+
     if (!id) continue;
     const name = rest.join("\t").trim() || id;
     entries.push({ id: id.trim(), name });
   }
+
   return entries;
 }
 
+const THOUGHT_LEVEL_SET: ReadonlySet<string> = new Set(AGY_THOUGHT_LEVELS);
+
 function isThoughtLevel(value: string): value is AgyThoughtLevel {
-  return (AGY_THOUGHT_LEVELS as readonly string[]).includes(value);
+  return THOUGHT_LEVEL_SET.has(value);
 }
 
 /** Groups agy effort variants into families, in first-seen order. */
-export function groupAgyModelFamilies(entries: readonly AgyModelEntry[]): readonly AgyModelFamily[] {
-  const families = new Map<string, { name: string; variants: Partial<Record<AgyThoughtLevel, string>> }>();
+export function groupAgyModelFamilies(
+  entries: readonly AgyModelEntry[],
+): readonly AgyModelFamily[] {
+  const families = new Map<
+    string,
+    { name: string; variants: Partial<Record<AgyThoughtLevel, string>> }
+  >();
+
   for (const entry of entries) {
     const idMatch = VARIANT_PATTERN.exec(entry.id);
     const nameMatch = VARIANT_NAME_PATTERN.exec(entry.name);
     const level = idMatch?.[2];
-    if (idMatch && nameMatch && level && isThoughtLevel(level) && nameMatch[2]?.toLowerCase() === level) {
-      const familyId = idMatch[1]!;
-      const family = families.get(familyId) ?? { name: nameMatch[1]!.trim(), variants: {} };
+
+    if (
+      idMatch &&
+      nameMatch &&
+      level &&
+      isThoughtLevel(level) &&
+      nameMatch[2]?.toLowerCase() === level
+    ) {
+      const familyId = idMatch[1];
+      const family = families.get(familyId) ?? { name: nameMatch[1].trim(), variants: {} };
       family.variants[level] = entry.id;
       families.set(familyId, family);
     } else if (!families.has(entry.id)) {
       families.set(entry.id, { name: entry.name, variants: {} });
     }
   }
-  return [...families].map(([id, family]) => ({ id, name: family.name, variants: family.variants }));
+
+  return [...families].map(([id, family]) => ({
+    id,
+    name: family.name,
+    variants: family.variants,
+  }));
 }
 
 export function contextWindowFor(familyId: string): number {
   for (const [prefix, tokens] of CONTEXT_WINDOWS) {
     if (familyId.startsWith(prefix)) return tokens;
   }
+
   return DEFAULT_CONTEXT_WINDOW;
 }
 
 function thinkingLevelMapFor(family: AgyModelFamily): ThinkingLevelMap | undefined {
   if (Object.keys(family.variants).length === 0) return undefined;
+
   return {
     off: null,
     minimal: null,
@@ -107,16 +134,18 @@ function thinkingLevelMapFor(family: AgyModelFamily): ThinkingLevelMap | undefin
 
 export function toProviderModel(family: AgyModelFamily): ProviderModel {
   const thinkingLevelMap = thinkingLevelMapFor(family);
-  return {
+
+  const base: ProviderModel = {
     id: family.id,
     name: family.name,
     reasoning: thinkingLevelMap !== undefined,
-    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: ["text", "image"],
     cost: { ...ZERO_COST },
     contextWindow: contextWindowFor(family.id),
     maxTokens: 64_000,
   };
+
+  return thinkingLevelMap !== undefined ? { ...base, thinkingLevelMap } : base;
 }
 
 export function defaultFallbackModels(): readonly ProviderModel[] {
@@ -131,7 +160,9 @@ export function defaultFallbackModels(): readonly ProviderModel[] {
 export function createModelRefresh(hooks: ModelProbeHooks) {
   return async (signal?: AbortSignal): Promise<readonly ProviderModel[]> => {
     const discovered = await hooks.models(signal);
+
     if (discovered.length === 0) return defaultFallbackModels();
+
     return groupAgyModelFamilies(discovered).map(toProviderModel);
   };
 }

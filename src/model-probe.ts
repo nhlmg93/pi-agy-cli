@@ -17,6 +17,7 @@ export async function probeAccountModels(
       timeout: 10_000,
       signal,
     });
+
     return parseAgyModelsOutput(stdout);
   } catch {
     return [];
