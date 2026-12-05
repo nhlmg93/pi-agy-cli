@@ -7,6 +7,9 @@
  * thinking level, so the model name and the effort never disagree.
  */
 
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import type { Api, Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { AGY_THOUGHT_LEVELS, type AgyThoughtLevel } from "./thinking-config.ts";
 
@@ -26,6 +29,11 @@ export interface AgyModelFamily {
 
 export interface ModelProbeHooks {
   readonly models: (signal?: AbortSignal) => Promise<readonly AgyModelEntry[]>;
+}
+
+export interface ModelCache {
+  readonly read: () => readonly AgyModelEntry[];
+  readonly write: (entries: readonly AgyModelEntry[]) => void;
 }
 
 const ZERO_COST = {
@@ -157,12 +165,64 @@ export function defaultFallbackModels(): readonly ProviderModel[] {
   ]).map(toProviderModel);
 }
 
-export function createModelRefresh(hooks: ModelProbeHooks) {
+export function defaultModelCachePath(env: NodeJS.ProcessEnv = process.env): string {
+  const cacheHome = env.XDG_CACHE_HOME || join(homedir(), ".cache");
+
+  return join(cacheHome, "pi-agy-cli", "models.tsv");
+}
+
+export function createFileModelCache(cachePath: string = defaultModelCachePath()): ModelCache {
+  return {
+    read: () => {
+      try {
+        return parseAgyModelsOutput(readFileSync(cachePath, "utf8"));
+      } catch {
+        return [];
+      }
+    },
+    write: (entries) => {
+      if (entries.length === 0) return;
+
+      const content = `${entries.map((entry) => `${entry.id}\t${entry.name}`).join("\n")}\n`;
+      const tmpPath = `${cachePath}.${process.pid}.tmp`;
+
+      try {
+        mkdirSync(dirname(cachePath), { recursive: true });
+        writeFileSync(tmpPath, content, "utf8");
+        renameSync(tmpPath, cachePath);
+      } catch {
+        // Best-effort cache; ignore read-only or unavailable cache paths.
+      }
+    },
+  };
+}
+
+export function loadInitialModels(cache?: ModelCache): readonly ProviderModel[] {
+  const cached = cache?.read() ?? [];
+
+  if (cached.length > 0) {
+    return groupAgyModelFamilies(cached).map(toProviderModel);
+  }
+
+  return defaultFallbackModels();
+}
+
+export function createModelRefresh(hooks: ModelProbeHooks, cache?: ModelCache) {
   return async (signal?: AbortSignal): Promise<readonly ProviderModel[]> => {
     const discovered = await hooks.models(signal);
 
-    if (discovered.length === 0) return defaultFallbackModels();
+    if (discovered.length > 0) {
+      cache?.write(discovered);
 
-    return groupAgyModelFamilies(discovered).map(toProviderModel);
+      return groupAgyModelFamilies(discovered).map(toProviderModel);
+    }
+
+    const cached = cache?.read() ?? [];
+
+    if (cached.length > 0) {
+      return groupAgyModelFamilies(cached).map(toProviderModel);
+    }
+
+    return defaultFallbackModels();
   };
 }

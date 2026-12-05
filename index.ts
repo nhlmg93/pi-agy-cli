@@ -12,8 +12,9 @@ import * as piAi from "@earendil-works/pi-ai";
 import type { Api, AssistantMessageEventStream, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+  createFileModelCache,
   createModelRefresh,
-  defaultFallbackModels,
+  loadInitialModels,
   type ProviderModel,
 } from "./src/account-models.ts";
 import { describeCliAuthStatus, probeCliAuthStatus } from "./src/cli-auth.ts";
@@ -129,13 +130,17 @@ function failStream(
 
 export default function (pi: ExtensionAPI): void {
   const probe = () => import("./src/model-probe.ts");
+  const modelCache = createFileModelCache();
 
-  const refreshModels = createModelRefresh({
-    models: async (signal) => (await probe()).probeAccountModels(signal),
-  });
+  const refreshModels = createModelRefresh(
+    {
+      models: async (signal) => (await probe()).probeAccountModels(signal),
+    },
+    modelCache,
+  );
 
-  // Fallback until pi's startup model refresh replaces it with the account's families.
-  const models = defaultFallbackModels().map(piModel);
+  // Seed from cached account models until pi's startup refresh replaces them.
+  const models = loadInitialModels(modelCache).map(piModel);
 
   unregisterSessionCleanup?.();
   unregisterSessionCleanup = attachSessionResourceCleanup(piAi, (sessionId) => {
