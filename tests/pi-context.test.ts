@@ -19,6 +19,7 @@ import {
   historyHashOfPrefix,
   MAX_HANDOFF_RESULT_BYTES,
   measureToolResultBytes,
+  neutralizeAgySlashCommands,
   REPLAY_BUDGET_BYTES,
   type IncomingToolResult,
   type PiInputContext,
@@ -493,5 +494,66 @@ describe("pi-context spawn prompt truncation", () => {
     }
 
     expect(textBlocks).toBe(1);
+  });
+});
+
+describe("pi-context agy slash command neutralization", () => {
+  it("neutralizes standalone agy built-in slash commands without corrupting paths", () => {
+    expect(
+      neutralizeAgySlashCommands(
+        "/compact mid-line /boost and (`/plan`, '/grill-me', \"/goal\", `/swarm`)",
+      ),
+    ).toBe(
+      "/\u200bcompact mid-line /\u200bboost and (`/\u200bplan`, '/\u200bgrill-me', \"/\u200bgoal\", `/\u200bswarm`)",
+    );
+
+    // Paths, hyphenated words, and non-agy slash commands stay untouched.
+    const untouched = "foo/compact /plan/notes.md /compact-mode /subagents /unknown";
+
+    expect(neutralizeAgySlashCommands(untouched)).toBe(untouched);
+  });
+
+  it("neutralizes outgoing ACP text blocks across spawn, prelude, and turn prompts", () => {
+    const context: PiInputContext = {
+      systemPrompt: "Mention /boost in system instructions.",
+      messages: [
+        { role: "user", content: "zmx send dev /compact", timestamp: 1 },
+        {
+          role: "user",
+          content: "why does /compact keep appearing?",
+          timestamp: 2,
+        },
+      ],
+    };
+
+    const turnBlocks = buildAcpPromptBlocks(context, "turn");
+    const spawnBlocks = buildAcpPromptBlocks(context, "spawn");
+    const spawnPrompts = buildSpawnPrompts(context);
+
+    expect(turnBlocks).toEqual([{ type: "text", text: "why does /\u200bcompact keep appearing?" }]);
+
+    for (const block of [...spawnBlocks, ...spawnPrompts.flat()]) {
+      if (block.type !== "text") continue;
+      expect(block.text).not.toContain("/compact");
+      expect(block.text).not.toContain("/boost");
+      expect(block.text).toContain("/\u200bcompact");
+      expect(block.text).toContain("/\u200bboost");
+    }
+
+    // Prelude chunks must also neutralize slash commands in oversized system prompts.
+    const preludeContext: PiInputContext = {
+      systemPrompt: `${"x".repeat(REPLAY_BUDGET_BYTES)} /boost`,
+      messages: [{ role: "user", content: "run /compact", timestamp: 3 }],
+    };
+
+    const preludePrompts = buildSpawnPrompts(preludeContext);
+
+    expect(preludePrompts.length).toBeGreaterThan(1);
+
+    for (const block of preludePrompts.flat()) {
+      if (block.type !== "text") continue;
+      expect(block.text).not.toContain("/compact");
+      expect(block.text).not.toContain("/boost");
+    }
   });
 });
