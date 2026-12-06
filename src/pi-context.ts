@@ -35,6 +35,24 @@ const MIN_HISTORY_HEADROOM_BYTES = 16_000;
 const MIN_TRUNCATED_ENTRY_BYTES = 1_024;
 const PRELUDE_ACK_SUFFIX = "\n\nReply with OK and wait for the next message.";
 
+/**
+ * Built-in `agy` slash commands that `agy acp` intercepts anywhere inside a
+ * `session/prompt` text block (hoisting the token onto the end of
+ * `<USER_REQUEST>` and injecting its slash-command prompt into metadata).
+ * pi owns slash commands before requests reach the provider, so these are
+ * always literal text and must be neutralized before sending to `agy`.
+ */
+const AGY_SLASH_COMMAND_PATTERN =
+  /(^|[\s([{"'`])\/(compact|goal|schedule|browser|plan|grill-me|teamwork|learn|boost|swarm|artifact)(?![\w/-])/g;
+
+export function neutralizeAgySlashCommands(text: string): string {
+  return text.replace(AGY_SLASH_COMMAND_PATTERN, "$1/\u200b$2");
+}
+
+function textPromptBlock(text: string): AcpPromptBlock {
+  return { type: "text", text: neutralizeAgySlashCommands(text) };
+}
+
 export type PiInputContext = PiContext | TranscriptContext;
 
 export interface ResolvedPiRequest {
@@ -429,7 +447,7 @@ export function buildSpawnPrompts(context: PiInputContext): readonly (readonly A
     const text = buildFlatPromptFromResolved(resolved);
     const blocks: AcpPromptBlock[] = [];
 
-    if (text) blocks.push({ type: "text", text });
+    if (text) blocks.push(textPromptBlock(text));
     blocks.push(...images);
 
     return [blocks];
@@ -438,7 +456,7 @@ export function buildSpawnPrompts(context: PiInputContext): readonly (readonly A
   const maxChunkBytes = PRELUDE_CHUNK_BYTES - utf8Bytes(PRELUDE_ACK_SUFFIX);
 
   const preludeChunks = splitUtf8Chunks(headerText, maxChunkBytes).map(
-    (chunk): readonly AcpPromptBlock[] => [{ type: "text", text: chunk + PRELUDE_ACK_SUFFIX }],
+    (chunk): readonly AcpPromptBlock[] => [textPromptBlock(chunk + PRELUDE_ACK_SUFFIX)],
   );
 
   const liveCap =
@@ -457,7 +475,7 @@ export function buildSpawnPrompts(context: PiInputContext): readonly (readonly A
 
   const finalBlocks: AcpPromptBlock[] = [];
 
-  if (finalText) finalBlocks.push({ type: "text", text: finalText });
+  if (finalText) finalBlocks.push(textPromptBlock(finalText));
   finalBlocks.push(...images);
 
   return [...preludeChunks, finalBlocks];
@@ -489,7 +507,7 @@ export function buildAcpPromptBlocks(
   const images = extractTrailingImages(last);
   const blocks: AcpPromptBlock[] = [];
 
-  if (text) blocks.push({ type: "text", text });
+  if (text) blocks.push(textPromptBlock(text));
   blocks.push(...images);
 
   return blocks;
