@@ -52,6 +52,7 @@ export const AcpPermissionToolCallSchema = Schema.Struct({
   mcpToolName: Schema.optional(Schema.String),
   _meta: Schema.optional(Schema.JsonObject),
   args: Schema.optional(Schema.JsonObject),
+  rawInput: Schema.optional(Schema.JsonObject),
 });
 
 export const AcpPermissionRequestParamsSchema = Schema.Struct({
@@ -70,6 +71,7 @@ export interface AcpPermissionRequestParams {
     readonly mcpToolName?: string;
     readonly _meta?: Schema.JsonObject;
     readonly args?: Schema.JsonObject;
+    readonly rawInput?: Schema.JsonObject;
   };
   readonly options?: readonly AcpPermissionOption[];
 }
@@ -139,13 +141,35 @@ export function encodeJsonRpcError(id: JsonRpcId, code: number, message: string)
   return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\n";
 }
 
+/** Generic MCP dispatch tool name used by agy >= 1.5.26 in permission requests. */
+const AGY_GENERIC_MCP_TOOL_NAME = "call_mcp_tool";
+
 function extractPiMcpToolIdentity(
   toolCall: AcpPermissionRequestParams["toolCall"],
 ): string | undefined {
   if (!toolCall) return undefined;
   const candidates: string[] = [];
 
-  if (toolCall.name !== undefined && toolCall.name.length > 0) {
+  if (toolCall.name === AGY_GENERIC_MCP_TOOL_NAME) {
+    // agy >= 1.5.26: generic `call_mcp_tool` wrapper; the target MCP server and
+    // tool live in `args` / `rawInput` as `ServerName` / `ToolName`.
+    const inputs = [toolCall.args, toolCall.rawInput].filter(
+      (input): input is Schema.JsonObject => input !== undefined,
+    );
+
+    if (inputs.length === 0) return undefined;
+
+    for (const input of inputs) {
+      const server = isString(input.ServerName) ? input.ServerName : undefined;
+      const tool = isString(input.ToolName) ? input.ToolName : undefined;
+
+      if (server !== PI_MCP_SERVER_NAME || tool === undefined || tool.length === 0) {
+        return undefined;
+      }
+
+      candidates.push(tool);
+    }
+  } else if (toolCall.name !== undefined && toolCall.name.length > 0) {
     if (!toolCall.name.startsWith(PI_MCP_TOOL_PREFIX)) {
       return undefined;
     }

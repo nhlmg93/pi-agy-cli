@@ -28,6 +28,14 @@ const STRIPPED_ENV_KEYS = [
   "GEMINI_HOME",
   "ELECTRON_RUN_AS_NODE",
   "CHROME_CRASHPAD_PIPE_NAME",
+  // agy treats any of these as "SSH session detected" and switches to its
+  // file-based token storage, ignoring the macOS Keychain sign-in. Under pi
+  // over SSH that store is usually empty, so `agy acp` fails with
+  // "Authentication required". Hiding them keeps agy on the Keychain; agy
+  // still falls back to file storage itself if the keyring is unreachable.
+  "SSH_CLIENT",
+  "SSH_CONNECTION",
+  "SSH_TTY",
 ] as const;
 
 export function buildAgyEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
