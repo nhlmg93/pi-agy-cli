@@ -168,8 +168,10 @@ function extractPromptText(promptBlocks) {
     .join("\n");
 
   const idx = full.lastIndexOf("USER:\n");
+  const tail = idx >= 0 ? full.slice(idx + 6) : full;
 
-  return idx >= 0 ? full.slice(idx + 6) : full;
+  // pi's tool-routing instructions mention "native" tools; they are not a request.
+  return tail.replace(/TOOL ROUTING:\n[^\n]*/g, "");
 }
 
 const SESSION_ID = "stub-session-1";

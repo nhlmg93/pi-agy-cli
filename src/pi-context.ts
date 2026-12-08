@@ -440,6 +440,9 @@ const STAGED_FRAMING_BYTES = utf8Bytes(
 
 const FINAL_FRAMING_BYTES = utf8Bytes(finalPartHead(Number(PART_FRAMING_DIGITS)));
 
+/** Room the final part keeps for recent history and live input beside the instructions. */
+const MIN_FINAL_BODY_BYTES = 32_000;
+
 /** Code-unit index of the longest prefix of `text` within `maxBytes` UTF-8 bytes. */
 function utf8PrefixEnd(text: string, maxBytes: number): number {
   let bytes = 0;
@@ -516,24 +519,27 @@ function packParts(units: readonly string[], budgetBytes: number): readonly stri
  * order: system/tool instructions, every history message, then the live input.
  * When that fits `REPLAY_BUDGET_BYTES` it is one prompt. Otherwise it is
  * replayed as framed parts (modelled on pi-agy-tether's turn planner): staged
- * parts that agy acknowledges with "OK", then a final part holding the newest
- * messages and the live input. Every part stays under `agy`'s 192,000-byte
- * single-input limit. History is never dropped; pi's compaction bounds it.
+ * parts of older history that agy acknowledges with "OK", then a final part
+ * holding the instructions, the newest messages and the live input. Every part
+ * stays under `agy`'s 192,000-byte single-input limit. History is never
+ * dropped; pi's compaction bounds it (see `estimateReplayTokens`).
  */
 export function buildSpawnPrompts(context: PiInputContext): readonly (readonly AcpPromptBlock[])[] {
   const resolved = resolvePiRequest(context);
-  const headerText = buildHeaderSections(resolved).join("\n\n");
+  const headerSections = buildHeaderSections(resolved);
+  const headerText = headerSections.join("\n\n");
+  const routing = headerSections.find((section) => section.startsWith("TOOL ROUTING:")) ?? "";
   const last = resolved.messages[resolved.messages.length - 1];
   const prior = last ? resolved.messages.slice(0, -1) : [];
   const liveSection = last ? renderLabeledMessage(last) : "";
   const images = extractTrailingImages(last);
+  const historyUnits = prior.map((message) => renderLabeledMessage(message));
 
-  const units = [
+  const singleText = [
     ...(headerText ? [headerText] : []),
-    ...prior.map((message) => renderLabeledMessage(message)),
-  ];
-
-  const singleText = [...units, ...(liveSection ? [liveSection] : [])].join("\n\n");
+    ...historyUnits,
+    ...(liveSection ? [liveSection] : []),
+  ].join("\n\n");
 
   if (utf8Bytes(singleText) <= REPLAY_BUDGET_BYTES) {
     const blocks: AcpPromptBlock[] = [];
@@ -544,25 +550,41 @@ export function buildSpawnPrompts(context: PiInputContext): readonly (readonly A
     return [blocks];
   }
 
-  // Final part: the live input plus as many of the newest whole units as fit.
+  // The instructions (system prompt, tool routing) stay next to the request,
+  // as in a single-prompt spawn: buried under hundreds of KB of staged history,
+  // models drift to agy's native tools. A header too large to share the final
+  // part is staged first, and the tool-routing reminder rides with the request.
   const finalBudget = REPLAY_BUDGET_BYTES - FINAL_FRAMING_BYTES;
-  const [liveOverflow, liveTail] = splitUtf8Tail(liveSection, finalBudget);
-  const finalUnits: string[] = liveTail ? [liveTail] : [];
-  let finalBytes = utf8Bytes(liveTail);
-  let staged = units.length;
+
+  const headerInFinal =
+    headerText !== "" && utf8Bytes(headerText) + 2 + MIN_FINAL_BODY_BYTES <= finalBudget;
+
+  const lead = headerInFinal ? headerText : routing;
+  const bodyBudget = finalBudget - (lead ? utf8Bytes(lead) + 2 : 0);
+
+  // Final part: the live input plus as many of the newest whole messages as fit.
+  const [liveOverflow, liveTail] = splitUtf8Tail(liveSection, bodyBudget);
+  const recent: string[] = [];
+  let usedBytes = utf8Bytes(liveTail);
+  let staged = historyUnits.length;
 
   if (!liveOverflow) {
     while (staged > 0) {
-      const unitBytes = utf8Bytes(units[staged - 1]) + (finalUnits.length > 0 ? 2 : 0);
+      const unitBytes = utf8Bytes(historyUnits[staged - 1]) + 2;
 
-      if (finalBytes + unitBytes > finalBudget) break;
-      finalUnits.unshift(units[staged - 1]);
-      finalBytes += unitBytes;
+      if (usedBytes + unitBytes > bodyBudget) break;
+      recent.unshift(historyUnits[staged - 1]);
+      usedBytes += unitBytes;
       staged--;
     }
   }
 
-  const stagedUnits = [...units.slice(0, staged), ...(liveOverflow ? [liveOverflow] : [])];
+  const stagedUnits = [
+    ...(headerText && !headerInFinal ? [headerText] : []),
+    ...historyUnits.slice(0, staged),
+    ...(liveOverflow ? [liveOverflow] : []),
+  ];
+
   const stagedTexts = packParts(stagedUnits, PRELUDE_CHUNK_BYTES - STAGED_FRAMING_BYTES);
   const total = stagedTexts.length + 1;
 
@@ -572,12 +594,30 @@ export function buildSpawnPrompts(context: PiInputContext): readonly (readonly A
     ),
   ]);
 
+  const finalText = [lead, ...recent, liveTail].filter((section) => section).join("\n\n");
+
   const finalBlocks: AcpPromptBlock[] = [
-    textPromptBlock(`${finalPartHead(total)}${finalUnits.join("\n\n")}`),
+    textPromptBlock(`${finalPartHead(total)}${finalText}`),
     ...images,
   ];
 
   return [...stagedPrompts, finalBlocks];
+}
+
+/**
+ * Estimated tokens of pi's whole conversation as a spawn would replay it
+ * (instructions plus every message, ~4 characters per token). agy reports only
+ * the context it holds itself, which can be far smaller than pi's history.
+ */
+export function estimateReplayTokens(context: PiInputContext): number {
+  const resolved = resolvePiRequest(context);
+  let chars = buildHeaderSections(resolved).join("\n\n").length;
+
+  for (const message of resolved.messages) {
+    chars += renderLabeledMessage(message).length + 2;
+  }
+
+  return Math.ceil(chars / 4);
 }
 
 export function buildLatestUserPrompt(context: PiInputContext, toolUpdateDelta?: string): string {

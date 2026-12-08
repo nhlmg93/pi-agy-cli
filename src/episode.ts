@@ -26,6 +26,7 @@ import {
   buildSpawnPrompts,
   computeHistoryHash,
   exceedsHandoffResultLimit,
+  estimateReplayTokens,
   extractHandoffInput,
   historyHashOfPrefix,
   MAX_HANDOFF_RESULT_BYTES,
@@ -105,6 +106,9 @@ export function runEpisode(
       const tools = resolved.tools;
       // Tool results for held calls, plus any user messages pi queued while the
       // tools ran. Steering rides with the results so the warm agy keeps its turn.
+      // pi's whole conversation, as a spawn would replay it. agy only reports
+      // the context it holds itself, which can be far smaller.
+      const replayTokens = estimateReplayTokens(request.context);
       const handoffInput = extractHandoffInput(request.context);
       const incomingToolResults = handoffInput.results;
       const steeringText = handoffInput.steeringText;
@@ -147,6 +151,27 @@ export function runEpisode(
       let toolUpdateDelta = "";
       const nextToolDigests = snapshotToolDigests(tools);
       const appDataDir = resolveAgyAppDataDir();
+
+      // Replaying more than the model's window into a fresh agy cannot work:
+      // fail with a context-overflow error so pi compacts and retries. pi's
+      // own summary requests (no tools) are exempt so compaction can run.
+      if (
+        mode === "spawn" &&
+        tools.length > 0 &&
+        request.model.contextWindow > 0 &&
+        replayTokens > request.model.contextWindow
+      ) {
+        if (parked) yield* request.pool.park(sessionKey, parked);
+
+        return yield* Effect.fail(
+          new AgyProcessError({
+            message:
+              `pi-agy-cli: this conversation is about ${replayTokens} tokens, but the ` +
+              `maximum context length is ${request.model.contextWindow} tokens for ` +
+              `${request.model.id}. Compact it before agy can take it over.`,
+          }),
+        );
+      }
 
       if (mode === "spawn" || !parked) {
         if (parked) {
@@ -203,21 +228,26 @@ export function runEpisode(
       };
 
       /**
-       * Reports the context agy holds now. `session/prompt` usage sums every model
-       * call of a prompt (which spans all of pi's tool round trips), so it is used
-       * only when agy sent no `usage_update`.
+       * Reports the context size pi should budget for: the larger of what agy
+       * holds now and pi's whole conversation (what a respawn must replay), so
+       * pi compacts before its history outgrows the model's window even while
+       * agy keeps a smaller context of its own. `session/prompt` usage sums every
+       * model call of a prompt (which spans all of pi's tool round trips), so it
+       * is used only when agy sent no `usage_update`.
        */
       const emitUsage = (outcome?: AcpPromptOutcome): void => {
         const context = active.handle.getContextUsage();
 
         if (context) {
+          const contextTokens = Math.max(context.used, replayTokens);
+
           bridge.handleEvent({
             type: "usage",
-            input: context.used,
+            input: contextTokens,
             output: 0,
             cacheRead: 0,
             cacheWrite: 0,
-            totalTokens: context.used,
+            totalTokens: contextTokens,
           });
         } else if (outcome?.usage) {
           bridge.handleEvent({
@@ -226,7 +256,7 @@ export function runEpisode(
             output: outcome.usage.outputTokens,
             cacheRead: outcome.usage.cachedReadTokens,
             cacheWrite: outcome.usage.cachedWriteTokens,
-            totalTokens: outcome.usage.totalTokens,
+            totalTokens: Math.max(outcome.usage.totalTokens, replayTokens),
           });
         }
       };

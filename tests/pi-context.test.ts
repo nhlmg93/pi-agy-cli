@@ -15,6 +15,7 @@ import {
   buildSpawnPrompts,
   buildTurnPrompt,
   computeHistoryHash,
+  estimateReplayTokens,
   exceedsHandoffResultLimit,
   extractHandoffInput,
   extractTrailingToolResults,
@@ -589,7 +590,9 @@ describe("pi-context spawn replay", () => {
     const bodies = expectFramedParts(prompts);
     const all = bodies.join("\n\n");
 
-    expect(bodies[0]?.startsWith("SYSTEM:\nSYSTEM-RULES")).toBe(true);
+    // Instructions ride with the request, not at the start of the staged history.
+    expect(bodies[0]).not.toContain("SYSTEM-RULES");
+    expect(bodies[bodies.length - 1]?.startsWith("SYSTEM:\nSYSTEM-RULES")).toBe(true);
     expect(bodies[bodies.length - 1]?.endsWith("USER:\nLIVE-REQUEST")).toBe(true);
 
     let cursor = -1;
@@ -640,6 +643,37 @@ describe("pi-context spawn replay", () => {
     expect(finalBody.endsWith("LIVE-END")).toBe(true);
     expect(bodies.slice(0, -1).join("")).toContain("LIVE-START");
     expect(countOccurrences(bodies.join(""), "😀")).toBe(70_000);
+  });
+
+  it("keeps tool routing in the final part when the instructions are staged", () => {
+    const prompts = buildSpawnPrompts({
+      systemPrompt: "s".repeat(250_000),
+      tools: [{ name: "read", description: "Read file", parameters: Type.Object({}) }],
+      messages: [...longConversation(10, 5_000), { role: "user", content: "GO", timestamp: 1 }],
+    });
+
+    const bodies = expectFramedParts(prompts);
+    const finalBody = bodies[bodies.length - 1] ?? "";
+
+    expect(bodies[0]?.startsWith("SYSTEM:\n")).toBe(true);
+    expect(finalBody.startsWith("TOOL ROUTING:\nAlways use the pi-tools MCP tools")).toBe(true);
+    expect(finalBody.endsWith("USER:\nGO")).toBe(true);
+  });
+
+  it("estimates the replayed conversation at about four characters per token", () => {
+    const small = estimateReplayTokens({
+      messages: [{ role: "user", content: "hi", timestamp: 1 }],
+    });
+
+    const large = estimateReplayTokens({
+      systemPrompt: "SYSTEM-RULES",
+      messages: longConversation(50, 4_000),
+    });
+
+    expect(small).toBeLessThan(10);
+    // 100 messages of ~4 KB each.
+    expect(large).toBeGreaterThan(100_000);
+    expect(large).toBeLessThan(105_000);
   });
 
   it("keeps every part under agy's single-input limit", () => {

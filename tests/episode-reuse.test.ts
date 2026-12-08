@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  isContextOverflow,
   normalizeContext,
   type Api,
   type AssistantMessage,
@@ -24,6 +25,7 @@ import { Schema } from "effect";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import registerExtension from "../index.ts";
+import { estimateReplayTokens } from "../src/pi-context.ts";
 
 const TEST_MODEL: Model<Api> = {
   id: "gemini-4-neon-high",
@@ -610,6 +612,53 @@ describe("episode warm reuse via index.ts", () => {
         expect(replayed, `ASK-${n}`).toContain(`ASK-${n} `);
         expect(replayed, `ANSWER-${n}`).toContain(`ANSWER-${n} `);
       }
+    },
+    TURN_TIMEOUT_MS,
+  );
+
+  it(
+    "reports pi's whole conversation size when agy holds less",
+    async () => {
+      const context: Context = { messages: [...longHistory(10, 8_000), user("question", 99)] };
+      const done = await runTurn(context, "sess-usage");
+
+      expect(done.message.usage.totalTokens).toBeGreaterThanOrEqual(
+        estimateReplayTokens(normalizeContext(context)),
+      );
+    },
+    TURN_TIMEOUT_MS,
+  );
+
+  it(
+    "asks pi to compact instead of replaying more than the model's window",
+    async () => {
+      // ~240k tokens of history against TEST_MODEL's 200k window.
+      const context: Context = {
+        tools: [READ_TOOL],
+        messages: [...longHistory(60, 8_000), user("question", 99)],
+      };
+
+      const failed = await runTurnTerminal(context, "sess-overflow");
+
+      if (failed.type !== "error") throw new Error("expected an overflow error");
+
+      expect(failed.reason).toBe("error");
+      expect(isContextOverflow(failed.error, TEST_MODEL.contextWindow)).toBe(true);
+      expect(readPids()).toHaveLength(0);
+    },
+    TURN_TIMEOUT_MS,
+  );
+
+  it(
+    "still replays pi's tool-less summary requests that exceed the window",
+    async () => {
+      const done = await runTurn(
+        { messages: [...longHistory(60, 8_000), user("summarize", 99)] },
+        "sess-summary",
+      );
+
+      expect(replyText(done.message)).toContain("PORT-OK");
+      expect(readPids()).toHaveLength(1);
     },
     TURN_TIMEOUT_MS,
   );
