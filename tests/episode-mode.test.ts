@@ -83,6 +83,22 @@ describe("episode-mode", () => {
     ).toBe("handoff");
   });
 
+  it("switches the model in place on a warm turn but respawns a held turn", () => {
+    const base = {
+      hasParkedProcess: true,
+      signatureMatches: true,
+      prefixMatches: true,
+      modelChanged: true,
+    };
+
+    expect(decideEpisodeMode({ ...base, pendingToolCallIds: [], incomingToolResultIds: [] })).toBe(
+      "turn",
+    );
+    expect(
+      decideEpisodeMode({ ...base, pendingToolCallIds: ["tc-1"], incomingToolResultIds: ["tc-1"] }),
+    ).toBe("spawn");
+  });
+
   it("forces spawn when matching tool results exceed the handoff limit", () => {
     expect(
       decideEpisodeMode({

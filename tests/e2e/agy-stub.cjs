@@ -17,19 +17,28 @@
  *                   and confirms it was denied ("NATIVE-DENIED")
  *   die             writes to stderr and exits with code 3
  *   failturn        returns a JSON-RPC error on session/prompt
- *   hang            never resolves session/prompt (for abort/cancel testing)
+ *   hang            never resolves session/prompt on its own; session/cancel ends it
+ *                   with stopReason "cancelled" (as real agy does)
+ *   stubborn-hang   never resolves session/prompt, even after session/cancel
  *   staggered:<delayMs>:<a>,<b>
  *                   fires tools/call for each tool, spacing starts by delayMs, then
  *                   streams "TOOL-DONE <results joined by |>"
  *   premature-end:<name>
  *                   fires tools/call without awaiting it and ends the turn after 10 ms
- *   partial-hang    streams a thought, text, and usage_update, then never resolves
+ *   partial-hang    streams a thought, text, and usage_update, then waits for
+ *                   session/cancel (resolves "cancelled")
+ *   [pi context part i/N ... reply with only OK]
+ *                   staged replay part: answers "OK" without acting on keywords
  *   partial-fail    streams a thought, text, and usage_update, then returns a JSON-RPC error
  *
  * Optional env hooks:
  *   AGY_STUB_PID_FILE      appends this process pid on start
  *   AGY_STUB_MCP_URL_FILE  appends the loopback MCP url on session/new
  *   AGY_STUB_CANCEL_FILE   appends the sessionId on session/cancel
+ *   AGY_STUB_MODEL_FILE    appends each session/set_model modelId
+ *   AGY_STUB_PROMPT_FILE   appends each session/prompt's full text as one JSON string line
+ *   AGY_STUB_TOOL_RESULT_FILE
+ *                          appends each tool:/tools: MCP result's text blocks as one JSON line
  */
 
 const fs = require("node:fs");
@@ -60,6 +69,9 @@ const send = (obj) => {
 };
 
 let mcpConfig = null;
+
+/** session/prompt request ids that end only when session/cancel arrives. */
+const cancellablePrompts = new Set();
 let mcpReqSeq = 1;
 const pendingClientRequests = new Map();
 
@@ -130,6 +142,18 @@ function sendPermissionRequest(sessionId, toolName) {
       },
     });
   });
+}
+
+function fullPromptText(promptBlocks) {
+  if (!Array.isArray(promptBlocks)) return "";
+
+  return promptBlocks
+    .map((b) =>
+      b && b.type === "text" && Object.prototype.toString.call(b.text) === "[object String]"
+        ? b.text
+        : "",
+    )
+    .join("\n");
 }
 
 function extractPromptText(promptBlocks) {
@@ -226,6 +250,10 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/set_model" || msg.method === "session/set_config_option") {
+    if (msg.method === "session/set_model" && process.env.AGY_STUB_MODEL_FILE) {
+      fs.appendFileSync(process.env.AGY_STUB_MODEL_FILE, `${msg.params?.modelId ?? ""}\n`);
+    }
+
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
 
     return;
@@ -239,12 +267,30 @@ rl.on("line", (line) => {
       );
     }
 
+    for (const id of cancellablePrompts) {
+      send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+    }
+
+    cancellablePrompts.clear();
+
     return;
   }
 
   if (msg.method === "session/prompt") {
     const text = extractPromptText(msg.params?.prompt);
     const reqId = msg.id;
+    const full = fullPromptText(msg.params?.prompt);
+
+    if (process.env.AGY_STUB_PROMPT_FILE) {
+      fs.appendFileSync(process.env.AGY_STUB_PROMPT_FILE, `${JSON.stringify(full)}\n`);
+    }
+
+    if (/^\[pi context part \d+\/\d+\. /.test(full)) {
+      sendUpdate("agent_message_chunk", "OK");
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+
+      return;
+    }
 
     if (text.includes("partial-hang") || text.includes("partial-fail")) {
       const failing = text.includes("partial-fail");
@@ -265,6 +311,8 @@ rl.on("line", (line) => {
           id: reqId,
           error: { code: -32000, message: "stub partial failure" },
         });
+      } else {
+        cancellablePrompts.add(reqId);
       }
 
       return;
@@ -350,6 +398,8 @@ rl.on("line", (line) => {
     }
 
     if (text.includes("hang")) {
+      if (!text.includes("stubborn-hang")) cancellablePrompts.add(reqId);
+
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -424,6 +474,15 @@ rl.on("line", (line) => {
         ),
       ).then((responses) => {
         const joined = responses.map((r) => r?.result?.content?.[0]?.text ?? "").join("|");
+
+        if (process.env.AGY_STUB_TOOL_RESULT_FILE) {
+          const texts = responses.flatMap((r) =>
+            (r?.result?.content ?? []).map((block) => (block?.type === "text" ? block.text : "")),
+          );
+
+          fs.appendFileSync(process.env.AGY_STUB_TOOL_RESULT_FILE, `${JSON.stringify(texts)}\n`);
+        }
+
         send({
           jsonrpc: "2.0",
           method: "session/update",

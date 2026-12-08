@@ -46,7 +46,12 @@ import { recordSpan } from "./tracing.ts";
 const TOOL_BATCH_WINDOW_MS = 25;
 
 /** How long agy gets to end a cancelled ACP turn before the process is retired. */
-const CANCEL_SETTLE_MS = 5_000;
+const CANCEL_SETTLE_MS = 3_000;
+
+/** Vendor of an agy model id (`gemini`, `claude`, `gpt`); sessions only switch models within one. */
+export function agyModelVendor(agyModelId: string): string {
+  return agyModelId.split("-")[0] ?? agyModelId;
+}
 
 /** Resolves true once `promise` settles, or false after `ms`. */
 function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
@@ -119,7 +124,7 @@ export function runEpisode(
         hasParkedProcess: parked !== undefined,
         signatureMatches:
           parked !== undefined &&
-          parked.handle.spec.model === request.model.id &&
+          agyModelVendor(parked.currentAgyModelId) === agyModelVendor(agyModelId) &&
           parked.handle.spec.cwd === cwd &&
           parked.systemPrompt === resolved.systemPrompt,
         prefixMatches,
@@ -132,6 +137,7 @@ export function runEpisode(
           incomingToolResults,
           MAX_HANDOFF_RESULT_BYTES - Buffer.byteLength(steeringText, "utf8"),
         ),
+        modelChanged: parked !== undefined && parked.currentAgyModelId !== agyModelId,
       });
 
       let active: ParkedProcess;
@@ -226,6 +232,8 @@ export function runEpisode(
       };
 
       let promptPromise: Promise<AcpPromptOutcome> | undefined = existingPromptPromise;
+      /** Set when agy's session itself is unusable (e.g. invalid thinking signature). */
+      let rebuildAfterFailure = false;
 
       /**
        * After the user interrupts, or a turn fails while agy is still running,
@@ -238,8 +246,16 @@ export function runEpisode(
       const parkAfterInterruption = (): Effect.Effect<void> =>
         Effect.gen(function* () {
           if (retiredActive) return;
+
+          if (rebuildAfterFailure) {
+            cancelPromptOnce();
+
+            return yield* retireActiveOnce();
+          }
+
           const prompt = promptPromise;
           const child = active.handle.child;
+
           const alive = (): boolean =>
             child.exitCode === null && child.signalCode === null && !child.killed;
 
@@ -494,6 +510,9 @@ export function runEpisode(
               }
 
               if (active.handle.mcp.hasPendingToolCalls()) {
+                // agy ended its turn while still holding tool calls: its session
+                // no longer matches pi's history, so rebuild instead of parking.
+                rebuildAfterFailure = true;
                 emitUsage();
                 finish(
                   Effect.fail(
@@ -514,6 +533,7 @@ export function runEpisode(
               });
 
               if (telemetry?.hiddenError) {
+                rebuildAfterFailure = telemetry.hiddenError.kind === "invalid_thinking_signature";
                 emitUsage();
                 finish(
                   Effect.fail(

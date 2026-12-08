@@ -13,13 +13,16 @@ import {
   buildFlatPrompt,
   buildLatestUserPrompt,
   buildSpawnPrompts,
+  buildTurnPrompt,
   computeHistoryHash,
   exceedsHandoffResultLimit,
+  extractHandoffInput,
   extractTrailingToolResults,
   historyHashOfPrefix,
   MAX_HANDOFF_RESULT_BYTES,
   measureToolResultBytes,
   neutralizeAgySlashCommands,
+  PRELUDE_CHUNK_BYTES,
   REPLAY_BUDGET_BYTES,
   type IncomingToolResult,
   type PiInputContext,
@@ -145,12 +148,102 @@ function textResult(text: string): IncomingToolResult {
   };
 }
 
-function expectSafeTruncatedText(text: string): void {
-  expect(utf8Length(text)).toBeLessThanOrEqual(REPLAY_BUDGET_BYTES);
-  expect(text.endsWith(TRUNCATION_MARKER)).toBe(true);
+/** agy truncates a single prompt's assembled input after this many bytes. */
+const AGY_SINGLE_INPUT_LIMIT_BYTES = 192_000;
+
+const STAGED_HEAD =
+  /^\[pi context part (\d+)\/(\d+)\. More context follows before the final request\. Do not summarize, answer, or call tools yet; reply with only OK\.\]\n\n/;
+
+const STAGED_TAIL = /\n\n\[End of context part (\d+)\/(\d+)\. Reply with only OK\.\]$/;
+
+const FINAL_HEAD =
+  /^\[pi context part (\d+)\/(\d+) \(final\)\. Combine all \d+ parts above in order and now follow the instructions below\.\]\n\n/;
+
+function promptText(prompt: readonly { readonly type: string; readonly text?: string }[]): string {
+  return prompt.map((block) => (block.type === "text" ? (block.text ?? "") : "")).join("");
+}
+
+function expectUtf8Safe(text: string): void {
   expect(text.includes("\uFFFD")).toBe(false);
   expect(LONE_SURROGATE.test(text)).toBe(false);
   expect(Buffer.from(text, "utf8").toString("utf8")).toBe(text);
+}
+
+/** Asserts the framing of a multi-part replay and returns each part's unframed body. */
+function expectFramedParts(
+  prompts: readonly (readonly { readonly type: string; readonly text?: string }[])[],
+): readonly string[] {
+  const total = prompts.length;
+
+  expect(total).toBeGreaterThan(1);
+
+  return prompts.map((prompt, index) => {
+    const text = promptText(prompt);
+
+    expectUtf8Safe(text);
+    expect(text.includes(TRUNCATION_MARKER)).toBe(false);
+
+    if (index < total - 1) {
+      expect(utf8Length(text)).toBeLessThanOrEqual(PRELUDE_CHUNK_BYTES);
+      const head = STAGED_HEAD.exec(text);
+      const tail = STAGED_TAIL.exec(text);
+
+      expect(head?.slice(1)).toEqual([String(index + 1), String(total)]);
+      expect(tail?.slice(1)).toEqual([String(index + 1), String(total)]);
+
+      return text.slice(head?.[0].length ?? 0, text.length - (tail?.[0].length ?? 0));
+    }
+
+    expect(utf8Length(text)).toBeLessThanOrEqual(REPLAY_BUDGET_BYTES);
+    const head = FINAL_HEAD.exec(text);
+
+    expect(head?.slice(1)).toEqual([String(total), String(total)]);
+
+    return text.slice(head?.[0].length ?? 0);
+  });
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1;
+}
+
+/** A conversation of `turns` user/assistant pairs, each carrying a unique token and `padBytes` of filler. */
+function longConversation(turns: number, padBytes: number): Message[] {
+  const messages: Message[] = [];
+
+  for (let i = 0; i < turns; i++) {
+    const n = String(i).padStart(4, "0");
+
+    messages.push({ role: "user", content: `ASK-${n} ${"q".repeat(padBytes)}`, timestamp: i });
+    messages.push({
+      role: "assistant",
+      content: [{ type: "text", text: `ANSWER-${n} ${"a".repeat(padBytes)}` }],
+      api: "pi-agy-cli",
+      provider: "pi-agy-cli",
+      model: "gemini-4-neon-high",
+      usage: usageOf(10, 0),
+      stopReason: "stop",
+      timestamp: i,
+    });
+  }
+
+  return messages;
+}
+
+function agyAssistant(
+  text: string,
+  stopReason: AssistantMessage["stopReason"] = "stop",
+): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api: "pi-agy-cli",
+    provider: "pi-agy-cli",
+    model: "gemini-4-neon-high",
+    usage: usageOf(10, 0),
+    stopReason,
+    timestamp: 2,
+  };
 }
 
 function oversizedToolResultContext(withHeader: boolean): PiInputContext {
@@ -464,36 +557,226 @@ describe("pi-context handoff result limits", () => {
   });
 });
 
-describe("pi-context spawn prompt truncation", () => {
-  it("truncates an oversized multi-byte tool result on a UTF-8 boundary", () => {
-    const prompts = buildSpawnPrompts(oversizedToolResultContext(false));
-    let textBlocks = 0;
+describe("pi-context spawn replay", () => {
+  it("sends a conversation that fits one prompt unframed", () => {
+    const prompts = buildSpawnPrompts({
+      systemPrompt: "Be concise.",
+      messages: [
+        { role: "user", content: "first", timestamp: 1 },
+        agyAssistant("reply"),
+        { role: "user", content: "second", timestamp: 3 },
+      ],
+    });
 
-    for (const prompt of prompts) {
-      for (const block of prompt) {
-        if (block.type !== "text") continue;
-        textBlocks++;
-        expectSafeTruncatedText(block.text);
-      }
-    }
+    expect(prompts).toHaveLength(1);
+    const text = promptText(prompts[0] ?? []);
 
-    expect(textBlocks).toBeGreaterThan(0);
+    expect(text).not.toContain("[pi context part");
+    expect(text).toContain("SYSTEM:\nBe concise.");
+    expect(text.indexOf("first")).toBeLessThan(text.indexOf("reply"));
+    expect(text.endsWith("USER:\nsecond")).toBe(true);
   });
 
-  it("keeps the live prompt UTF-8 safe when instructions move into a prelude", () => {
-    const prompts = buildSpawnPrompts(oversizedToolResultContext(true));
-    const live = prompts[prompts.length - 1] ?? [];
-    let textBlocks = 0;
+  it("replays every history message, in order, across framed parts", () => {
+    const history = longConversation(60, 5_000);
+    const live: Message = { role: "user", content: "LIVE-REQUEST", timestamp: 999 };
 
-    expect(prompts.length).toBeGreaterThan(1);
+    const prompts = buildSpawnPrompts({
+      systemPrompt: "SYSTEM-RULES",
+      messages: [...history, live],
+    });
 
-    for (const block of live) {
-      if (block.type !== "text") continue;
-      textBlocks++;
-      expectSafeTruncatedText(block.text);
+    const bodies = expectFramedParts(prompts);
+    const all = bodies.join("\n\n");
+
+    expect(bodies[0]?.startsWith("SYSTEM:\nSYSTEM-RULES")).toBe(true);
+    expect(bodies[bodies.length - 1]?.endsWith("USER:\nLIVE-REQUEST")).toBe(true);
+
+    let cursor = -1;
+
+    for (let i = 0; i < 60; i++) {
+      const n = String(i).padStart(4, "0");
+
+      for (const token of [`ASK-${n} `, `ANSWER-${n} `]) {
+        expect(countOccurrences(all, token), token).toBe(1);
+        const at = all.indexOf(token);
+
+        expect(at, token).toBeGreaterThan(cursor);
+        cursor = at;
+      }
+    }
+  });
+
+  it("splits an oversized history message across parts without truncating it", () => {
+    for (const withHeader of [false, true]) {
+      const context = oversizedToolResultContext(withHeader);
+
+      const prompts = buildSpawnPrompts({
+        ...context,
+        messages: [...context.messages, { role: "user", content: "LIVE", timestamp: 9 }],
+      });
+
+      const all = expectFramedParts(prompts).join("");
+
+      expect(countOccurrences(all, "😀")).toBe(50_000);
+      expect(all.endsWith("USER:\nLIVE")).toBe(true);
+    }
+  });
+
+  it("keeps the end of an oversized live message in the final part", () => {
+    const live: Message = {
+      role: "user",
+      content: `LIVE-START ${"😀".repeat(70_000)} LIVE-END`,
+      timestamp: 2,
+    };
+
+    const prompts = buildSpawnPrompts({
+      messages: [{ role: "user", content: "EARLIER", timestamp: 1 }, agyAssistant("REPLY"), live],
+    });
+
+    const bodies = expectFramedParts(prompts);
+    const finalBody = bodies[bodies.length - 1] ?? "";
+
+    expect(finalBody.endsWith("LIVE-END")).toBe(true);
+    expect(bodies.slice(0, -1).join("")).toContain("LIVE-START");
+    expect(countOccurrences(bodies.join(""), "😀")).toBe(70_000);
+  });
+
+  it("keeps every part under agy's single-input limit", () => {
+    const prompts = buildSpawnPrompts({
+      systemPrompt: "s".repeat(250_000),
+      messages: [...longConversation(30, 9_000), { role: "user", content: "GO", timestamp: 1 }],
+    });
+
+    for (const prompt of prompts) {
+      expect(utf8Length(promptText(prompt))).toBeLessThanOrEqual(AGY_SINGLE_INPUT_LIMIT_BYTES);
     }
 
-    expect(textBlocks).toBe(1);
+    expect(countOccurrences(expectFramedParts(prompts).join(""), "s")).toBeGreaterThanOrEqual(
+      250_000,
+    );
+  });
+});
+
+describe("pi-context warm turn prompt", () => {
+  const acked: Message[] = [{ role: "user", content: "start", timestamp: 1 }, agyAssistant("done")];
+
+  it("sends a single new user message as plain text", () => {
+    const messages = [...acked, { role: "user" as const, content: "next step", timestamp: 3 }];
+
+    expect(buildTurnPrompt({ messages }, acked.length)).toBe("next step");
+  });
+
+  it("skips agy's own interrupted answer and sends only the new message", () => {
+    const messages: Message[] = [
+      ...acked,
+      { role: "user", content: "long task", timestamp: 3 },
+      agyAssistant("partial answ", "aborted"),
+      { role: "user", content: "actually stop", timestamp: 5 },
+    ];
+
+    expect(buildTurnPrompt({ messages }, 3)).toBe("actually stop");
+  });
+
+  it("includes assistant messages from other pi providers after a model switch", () => {
+    const claude: AssistantMessage = {
+      ...agyAssistant("CLAUDE-SAID"),
+      api: "pi-claude-cli",
+      provider: "pi-claude-cli",
+      model: "claude-opus-5-5",
+    };
+
+    const messages: Message[] = [
+      ...acked,
+      { role: "user", content: "ask claude", timestamp: 3 },
+      claude,
+      { role: "user", content: "back to gemini", timestamp: 5 },
+    ];
+
+    const prompt = buildTurnPrompt({ messages }, acked.length);
+
+    expect(prompt).toBe("USER:\nask claude\n\nASSISTANT:\nCLAUDE-SAID\n\nUSER:\nback to gemini");
+  });
+
+  it("labels tool results whose held calls were cancelled", () => {
+    const messages: Message[] = [
+      ...acked,
+      toolResultMessage({ ...BASE_TOOL_RESULT, text: "RESULT-TEXT" }),
+      { role: "user", content: "and then?", timestamp: 4 },
+    ];
+
+    const prompt = buildTurnPrompt({ messages }, acked.length);
+
+    expect(prompt).toContain("RESULT-TEXT");
+    expect(prompt.endsWith("USER:\nand then?")).toBe(true);
+  });
+
+  it("asks agy to continue when pi retries a request agy already has", () => {
+    expect(buildTurnPrompt({ messages: acked }, acked.length)).toMatch(
+      /Continue from where you left off/,
+    );
+  });
+
+  it("puts the tool update delta before the new input", () => {
+    const messages = [...acked, { role: "user" as const, content: "go", timestamp: 3 }];
+
+    expect(buildTurnPrompt({ messages }, acked.length, "<harness_tool_update/>")).toBe(
+      "<harness_tool_update/>\n\ngo",
+    );
+  });
+});
+
+describe("pi-context handoff input", () => {
+  const toolUse = assistantMessage(BASE_ASSISTANT);
+  const result = toolResultMessage(BASE_TOOL_RESULT);
+
+  it("returns the trailing tool results with no steering", () => {
+    const input = extractHandoffInput({ messages: [userMessage(BASE_USER), toolUse, result] });
+
+    expect(input.results.map((r) => r.toolCallId)).toEqual(["tc-1"]);
+    expect(input.steeringText).toBe("");
+    expect(input.steeringHasImages).toBe(false);
+  });
+
+  it("carries user messages queued after the tool results as steering", () => {
+    const input = extractHandoffInput({
+      messages: [
+        userMessage(BASE_USER),
+        toolUse,
+        result,
+        { role: "user", content: "use the other file", timestamp: 4 },
+        { role: "user", content: "and hurry", timestamp: 5 },
+      ],
+    });
+
+    expect(input.results.map((r) => r.toolCallId)).toEqual(["tc-1"]);
+    expect(input.steeringText).toMatch(
+      /^\[The user sent the following message while you were working/,
+    );
+    expect(input.steeringText).toContain("USER:\nuse the other file\n\nUSER:\nand hurry");
+    expect(input.steeringHasImages).toBe(false);
+  });
+
+  it("flags steering that carries images", () => {
+    const input = extractHandoffInput({
+      messages: [userMessage(BASE_USER), toolUse, result, userMessage(BASE_USER)],
+    });
+
+    expect(input.results).toHaveLength(1);
+    expect(input.steeringHasImages).toBe(true);
+  });
+
+  it("returns no results for a plain new user turn", () => {
+    const input = extractHandoffInput({
+      messages: [
+        { role: "user", content: "a", timestamp: 1 },
+        agyAssistant("b"),
+        { role: "user", content: "c", timestamp: 3 },
+      ],
+    });
+
+    expect(input.results).toEqual([]);
+    expect(input.steeringText).toBe("");
   });
 });
 

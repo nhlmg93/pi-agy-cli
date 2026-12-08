@@ -184,9 +184,8 @@ export default function (pi: ExtensionAPI): void {
     await retireSessionIfLoaded(getSessionKey(ctx));
   });
 
-  pi.on("model_select", async (_event, ctx) => {
-    await retireSessionIfLoaded(getSessionKey(ctx));
-  });
+  // No model_select retirement: the episode switches the warm agy session's
+  // model in place (session/set_model) and only respawns for a vendor change.
 
   pi.on("session_tree", async (_event, ctx) => {
     await retireSessionIfLoaded(getSessionKey(ctx));

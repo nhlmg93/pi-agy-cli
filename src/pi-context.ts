@@ -437,6 +437,7 @@ const STAGED_FRAMING_BYTES = utf8Bytes(
   stagedPartHead(Number(PART_FRAMING_DIGITS), Number(PART_FRAMING_DIGITS)) +
     stagedPartTail(Number(PART_FRAMING_DIGITS), Number(PART_FRAMING_DIGITS)),
 );
+
 const FINAL_FRAMING_BYTES = utf8Bytes(finalPartHead(Number(PART_FRAMING_DIGITS)));
 
 /** Code-unit index of the longest prefix of `text` within `maxBytes` UTF-8 bytes. */
@@ -566,7 +567,9 @@ export function buildSpawnPrompts(context: PiInputContext): readonly (readonly A
   const total = stagedTexts.length + 1;
 
   const stagedPrompts = stagedTexts.map((text, index): readonly AcpPromptBlock[] => [
-    textPromptBlock(`${stagedPartHead(index + 1, total)}${text}${stagedPartTail(index + 1, total)}`),
+    textPromptBlock(
+      `${stagedPartHead(index + 1, total)}${text}${stagedPartTail(index + 1, total)}`,
+    ),
   ]);
 
   const finalBlocks: AcpPromptBlock[] = [
@@ -592,12 +595,19 @@ export function buildLatestUserPrompt(context: PiInputContext, toolUpdateDelta?:
 const CONTINUE_PROMPT =
   "[Your previous turn ended before its answer reached the user (interrupted or failed). Continue from where you left off.]";
 
+const AGY_PROVIDER_ID = "pi-agy-cli";
+
+function isAgyAssistant(message: Message): boolean {
+  return message.role === "assistant" && message.provider === AGY_PROVIDER_ID;
+}
+
 /**
  * Prompt for a warm `agy` session: everything pi added after the prefix `agy`
- * acknowledged, minus assistant messages (agy wrote those itself, including a
- * partial answer the user interrupted). One new user message is sent as-is;
- * anything more (e.g. tool results whose held calls were cancelled) is sent
- * labeled. Nothing new means pi is retrying a failed turn.
+ * acknowledged, minus agy's own assistant messages (agy wrote those itself,
+ * including a partial answer the user interrupted). Assistant messages from
+ * other pi providers (the user switched models and back) are included. One new
+ * user message is sent as-is; anything more (e.g. tool results whose held calls
+ * were cancelled) is sent labeled. Nothing new means pi is retrying a failed turn.
  */
 export function buildTurnPrompt(
   context: PiInputContext,
@@ -608,7 +618,7 @@ export function buildTurnPrompt(
 
   const delta = resolved.messages
     .slice(acknowledgedPrefixLength)
-    .filter((message) => message.role !== "assistant");
+    .filter((message) => !isAgyAssistant(message));
 
   const body =
     delta.length === 0

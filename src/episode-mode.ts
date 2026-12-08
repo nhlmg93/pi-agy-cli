@@ -11,6 +11,8 @@ export interface EpisodeDecisionInput {
   readonly pendingToolCallIds: readonly string[];
   readonly incomingToolResultIds: readonly string[];
   readonly handoffResultsWithinLimit?: boolean;
+  /** The request targets a different agy model than the parked session runs. */
+  readonly modelChanged?: boolean;
 }
 
 export function decideEpisodeMode(input: EpisodeDecisionInput): EpisodeMode {
@@ -20,6 +22,9 @@ export function decideEpisodeMode(input: EpisodeDecisionInput): EpisodeMode {
 
   if (input.pendingToolCallIds.length > 0) {
     if (input.handoffResultsWithinLimit === false) return "spawn";
+
+    // A held agy turn cannot switch models mid-turn.
+    if (input.modelChanged === true) return "spawn";
 
     const expected = new Set(input.pendingToolCallIds);
 

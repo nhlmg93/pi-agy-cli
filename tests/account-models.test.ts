@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  contextWindowFor,
   createModelRefresh,
   defaultFallbackModels,
   parseAgyModelsOutput,
@@ -7,6 +8,13 @@ import {
 } from "../src/account-models.ts";
 
 describe("account-models", () => {
+  it("registers the context windows agy enforces", () => {
+    // agy records max_context_tokens = 512000 for Gemini model calls.
+    expect(contextWindowFor("gemini-4-neon")).toBe(512_000);
+    expect(contextWindowFor("gemini-pro-orchestrator-neon")).toBe(512_000);
+    expect(contextWindowFor("claude-opus-5-5")).toBe(1_000_000);
+  });
+
   it("parses tab-separated agy models output and skips header lines", () => {
     const stdout = [
       "Fetching available models...",

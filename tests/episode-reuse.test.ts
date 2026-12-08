@@ -14,13 +14,13 @@ import {
 } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
-  ModelSelectEvent,
   ProviderConfig,
   SessionCompactEvent,
   SessionShutdownEvent,
   SessionStartEvent,
   SessionTreeEvent,
 } from "@earendil-works/pi-coding-agent";
+import { Schema } from "effect";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import registerExtension from "../index.ts";
@@ -46,22 +46,24 @@ const READ_TOOL = {
 
 const TURN_TIMEOUT_MS = 30_000;
 
-const ENV_KEYS = ["XDG_STATE_HOME", "AGY_STUB_PID_FILE", "PI_AGY_CLI_BIN"] as const;
+const ENV_KEYS = [
+  "XDG_STATE_HOME",
+  "AGY_STUB_PID_FILE",
+  "AGY_STUB_MODEL_FILE",
+  "AGY_STUB_PROMPT_FILE",
+  "AGY_STUB_TOOL_RESULT_FILE",
+  "PI_AGY_CLI_BIN",
+  "HOME",
+] as const;
 
 type EnvKey = (typeof ENV_KEYS)[number];
 
-type RetireHook = "session_start" | "model_select" | "session_tree" | "session_compact";
+type RetireHook = "session_start" | "session_tree" | "session_compact";
 
-const RETIRE_HOOKS: readonly RetireHook[] = [
-  "session_start",
-  "model_select",
-  "session_tree",
-  "session_compact",
-];
+const RETIRE_HOOKS: readonly RetireHook[] = ["session_start", "session_tree", "session_compact"];
 
 type HookEvent =
   | SessionStartEvent
-  | Pick<ModelSelectEvent, "type" | "previousModel" | "source">
   | SessionTreeEvent
   | Pick<SessionCompactEvent, "type" | "fromExtension" | "reason" | "willRetry">
   | SessionShutdownEvent;
@@ -76,10 +78,13 @@ type StreamSimple = NonNullable<ProviderConfig["streamSimple"]>;
 
 type DoneEvent = Extract<AssistantMessageEvent, { type: "done" }>;
 
+type ErrorEvent = Extract<AssistantMessageEvent, { type: "error" }>;
+
 interface FakePi {
   readonly api: ExtensionAPI;
   readonly invoke: (event: HookEvent, sessionId: string) => Promise<void>;
   readonly streamSimple: () => StreamSimple;
+  readonly hasHandler: (event: string) => boolean;
 }
 
 function createFakePi(): FakePi {
@@ -117,6 +122,7 @@ function createFakePi(): FakePi {
 
       return registeredStream;
     },
+    hasHandler: (event) => handlers.has(event),
   };
 }
 
@@ -124,8 +130,6 @@ function hookEvent(hook: RetireHook): HookEvent {
   switch (hook) {
     case "session_start":
       return { type: "session_start", reason: "new" };
-    case "model_select":
-      return { type: "model_select", previousModel: undefined, source: "set" };
     case "session_tree":
       return { type: "session_tree", newLeafId: "leaf-2", oldLeafId: "leaf-1" };
     case "session_compact":
@@ -177,19 +181,98 @@ function readPids(): readonly string[] {
     .filter((line) => line.length > 0);
 }
 
-async function runTurn(context: Context, sessionId: string): Promise<DoneEvent> {
+interface TurnOptions {
+  readonly model?: Model<Api>;
+  /** Aborts the turn once streamed text contains this marker. */
+  readonly abortOnText?: string;
+}
+
+async function runTurnTerminal(
+  context: Context,
+  sessionId: string,
+  options: TurnOptions = {},
+): Promise<DoneEvent | ErrorEvent> {
   if (!pi) throw new Error("fake pi is not initialized");
-  const stream = pi.streamSimple()(TEST_MODEL, normalizeContext(context), { sessionId });
+  const controller = new AbortController();
+
+  const stream = pi.streamSimple()(options.model ?? TEST_MODEL, normalizeContext(context), {
+    sessionId,
+    signal: controller.signal,
+  });
 
   for await (const event of stream) {
-    if (event.type === "done") return event;
-
-    if (event.type === "error") {
-      throw new Error(event.error.errorMessage ?? `turn ended with ${event.reason}`);
+    if (
+      options.abortOnText &&
+      event.type === "text_delta" &&
+      event.delta.includes(options.abortOnText)
+    ) {
+      controller.abort();
     }
+
+    if (event.type === "done" || event.type === "error") return event;
   }
 
   throw new Error("stream ended without a terminal event");
+}
+
+async function runTurn(
+  context: Context,
+  sessionId: string,
+  model?: Model<Api>,
+): Promise<DoneEvent> {
+  const event = await runTurnTerminal(context, sessionId, { model });
+
+  if (event.type === "error") {
+    throw new Error(event.error.errorMessage ?? `turn ended with ${event.reason}`);
+  }
+
+  return event;
+}
+
+function readLines(name: string): readonly string[] {
+  const file = join(workDir, name);
+
+  if (!existsSync(file)) return [];
+
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0);
+}
+
+const decodePromptRecord = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.String));
+
+/** Full text of every session/prompt the stub received, in order. */
+function readPrompts(): readonly string[] {
+  return readLines("prompts.jsonl").map((line) => decodePromptRecord(line));
+}
+
+function longHistory(turns: number, padBytes: number): Message[] {
+  const messages: Message[] = [];
+
+  for (let i = 0; i < turns; i++) {
+    const n = String(i).padStart(4, "0");
+
+    messages.push(user(`ASK-${n} ${"q".repeat(padBytes)}`, i));
+    messages.push({
+      role: "assistant",
+      content: [{ type: "text", text: `ANSWER-${n} ${"a".repeat(padBytes)}` }],
+      api: "pi-agy-cli",
+      provider: "pi-agy-cli",
+      model: TEST_MODEL.id,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop",
+      timestamp: i,
+    });
+  }
+
+  return messages;
 }
 
 describe("episode warm reuse via index.ts", () => {
@@ -200,6 +283,11 @@ describe("episode warm reuse via index.ts", () => {
     process.env.XDG_STATE_HOME = join(workDir, "state");
     process.env.AGY_STUB_PID_FILE = join(workDir, "pids.txt");
     process.env.PI_AGY_CLI_BIN = resolve("tests/e2e/agy-stub.cjs");
+    process.env.AGY_STUB_MODEL_FILE = join(workDir, "models.txt");
+    process.env.AGY_STUB_PROMPT_FILE = join(workDir, "prompts.jsonl");
+    process.env.AGY_STUB_TOOL_RESULT_FILE = join(workDir, "tool-results.jsonl");
+    // Keeps agy session-db telemetry lookups away from the real home directory.
+    process.env.HOME = join(workDir, "home");
 
     pi = createFakePi();
     registerExtension(pi.api);
@@ -342,5 +430,187 @@ describe("episode warm reuse via index.ts", () => {
       }
     },
     TURN_TIMEOUT_MS * 2,
+  );
+  it(
+    "does not retire the warm process on model_select",
+    () => {
+      expect(pi?.hasHandler("model_select")).toBe(false);
+    },
+    TURN_TIMEOUT_MS,
+  );
+
+  it(
+    "keeps the warm process when the user steers mid tool call",
+    async () => {
+      const toolUser = user("tool:read", 1);
+      const done1 = await runTurn({ tools: [READ_TOOL], messages: [toolUser] }, "sess-steer");
+      const call = done1.message.content.find((block) => block.type === "toolCall");
+
+      if (!call || call.type !== "toolCall") throw new Error("missing toolCall block");
+
+      const done2 = await runTurn(
+        {
+          tools: [READ_TOOL],
+          messages: [
+            toolUser,
+            done1.message,
+            toolResult(call.id, "FILE-42"),
+            user("STEER-NOTE", 6),
+          ],
+        },
+        "sess-steer",
+      );
+
+      expect(replyText(done2.message)).toContain("TOOL-DONE FILE-42");
+      expect(readPids()).toHaveLength(1);
+
+      const delivered = readLines("tool-results.jsonl").at(-1) ?? "[]";
+
+      expect(delivered).toContain("FILE-42");
+      expect(delivered).toContain("while you were working");
+      expect(delivered).toContain("STEER-NOTE");
+    },
+    TURN_TIMEOUT_MS,
+  );
+
+  it(
+    "keeps the warm process after the user interrupts a turn",
+    async () => {
+      const user1 = user("hang", 1);
+
+      const aborted = await runTurnTerminal({ messages: [user1] }, "sess-abort", {
+        abortOnText: "hanging",
+      });
+
+      expect(aborted.type).toBe("error");
+
+      if (aborted.type !== "error") throw new Error("expected an aborted turn");
+      expect(aborted.reason).toBe("aborted");
+
+      const done2 = await runTurn(
+        { messages: [user1, aborted.error, user("after the interrupt", 2)] },
+        "sess-abort",
+      );
+
+      expect(replyText(done2.message)).toContain("PORT-OK");
+      expect(readPids()).toHaveLength(1);
+      expect(readPrompts().at(-1)).toBe("after the interrupt");
+    },
+    TURN_TIMEOUT_MS,
+  );
+
+  it(
+    "retires the process when agy ignores the cancel",
+    async () => {
+      const user1 = user("stubborn-hang", 1);
+
+      const aborted = await runTurnTerminal({ messages: [user1] }, "sess-stubborn", {
+        abortOnText: "hanging",
+      });
+
+      if (aborted.type !== "error") throw new Error("expected an aborted turn");
+
+      const done2 = await runTurn(
+        { messages: [user1, aborted.error, user("after the interrupt", 2)] },
+        "sess-stubborn",
+      );
+
+      expect(replyText(done2.message)).toContain("PORT-OK");
+      expect(readPids()).toHaveLength(2);
+    },
+    TURN_TIMEOUT_MS,
+  );
+
+  it(
+    "keeps the warm process when a turn fails and pi retries it",
+    async () => {
+      const user1 = user("failturn", 1);
+      const failed = await runTurnTerminal({ messages: [user1] }, "sess-fail");
+
+      expect(failed.type).toBe("error");
+
+      const retried = await runTurn({ messages: [user1] }, "sess-fail");
+
+      expect(replyText(retried.message)).toContain("PORT-OK");
+      expect(readPids()).toHaveLength(1);
+      expect(readPrompts().at(-1)).toMatch(/Continue from where you left off/);
+    },
+    TURN_TIMEOUT_MS,
+  );
+
+  it(
+    "switches models in place on the warm process",
+    async () => {
+      const user1 = user("hello", 1);
+      const done1 = await runTurn({ messages: [user1] }, "sess-model");
+
+      const orchestrator: Model<Api> = {
+        ...TEST_MODEL,
+        id: "gemini-pro-orchestrator-neon",
+        name: "Orchestrator (Neon)",
+      };
+
+      const done2 = await runTurn(
+        { messages: [user1, done1.message, user("follow up", 2)] },
+        "sess-model",
+        orchestrator,
+      );
+
+      expect(replyText(done2.message)).toContain("PORT-OK");
+      expect(readPids()).toHaveLength(1);
+      expect(readLines("models.txt").at(-1)).toBe("gemini-pro-orchestrator-neon");
+      expect(readPrompts().at(-1)).toBe("follow up");
+    },
+    TURN_TIMEOUT_MS,
+  );
+
+  it(
+    "respawns when switching to a model from another vendor",
+    async () => {
+      const user1 = user("hello", 1);
+      const done1 = await runTurn({ messages: [user1] }, "sess-vendor");
+      const claude: Model<Api> = { ...TEST_MODEL, id: "claude-opus-5-5", name: "Claude Opus 5.5" };
+
+      await runTurn(
+        { messages: [user1, done1.message, user("follow up", 2)] },
+        "sess-vendor",
+        claude,
+      );
+
+      expect(readPids()).toHaveLength(2);
+    },
+    TURN_TIMEOUT_MS,
+  );
+
+  it(
+    "replays the whole history into a fresh process",
+    async () => {
+      const history = longHistory(30, 8_000);
+
+      const done = await runTurn(
+        { systemPrompt: "SYSTEM-RULES", messages: [...history, user("final question", 99)] },
+        "sess-replay",
+      );
+
+      expect(replyText(done.message)).toContain("PORT-OK");
+      expect(readPids()).toHaveLength(1);
+
+      const prompts = readPrompts();
+      const replayed = prompts.join("\n");
+
+      expect(prompts.length).toBeGreaterThan(2);
+      expect(prompts[0]).toMatch(/^\[pi context part 1\/\d+\. /);
+      expect(prompts.at(-1)).toMatch(/^\[pi context part (\d+)\/\1 \(final\)/);
+      expect(prompts.at(-1)?.endsWith("USER:\nfinal question")).toBe(true);
+      expect(replayed).toContain("SYSTEM-RULES");
+
+      for (let i = 0; i < 30; i++) {
+        const n = String(i).padStart(4, "0");
+
+        expect(replayed, `ASK-${n}`).toContain(`ASK-${n} `);
+        expect(replayed, `ANSWER-${n}`).toContain(`ANSWER-${n} `);
+      }
+    },
+    TURN_TIMEOUT_MS,
   );
 });
