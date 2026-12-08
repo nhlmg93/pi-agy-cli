@@ -589,15 +589,51 @@ export function buildLatestUserPrompt(context: PiInputContext, toolUpdateDelta?:
   return toolUpdateDelta || body;
 }
 
+const CONTINUE_PROMPT =
+  "[Your previous turn ended before its answer reached the user (interrupted or failed). Continue from where you left off.]";
+
+/**
+ * Prompt for a warm `agy` session: everything pi added after the prefix `agy`
+ * acknowledged, minus assistant messages (agy wrote those itself, including a
+ * partial answer the user interrupted). One new user message is sent as-is;
+ * anything more (e.g. tool results whose held calls were cancelled) is sent
+ * labeled. Nothing new means pi is retrying a failed turn.
+ */
+export function buildTurnPrompt(
+  context: PiInputContext,
+  acknowledgedPrefixLength: number,
+  toolUpdateDelta?: string,
+): string {
+  const resolved = resolvePiRequest(context);
+
+  const delta = resolved.messages
+    .slice(acknowledgedPrefixLength)
+    .filter((message) => message.role !== "assistant");
+
+  const body =
+    delta.length === 0
+      ? CONTINUE_PROMPT
+      : delta.length === 1 && delta[0].role === "user"
+        ? renderMessageText(delta[0])
+        : delta.map((message) => renderLabeledMessage(message)).join("\n\n");
+
+  return toolUpdateDelta ? `${toolUpdateDelta}\n\n${body}` : body;
+}
+
 export function buildAcpPromptBlocks(
   context: PiInputContext,
   mode: "spawn" | "turn",
   toolUpdateDelta?: string,
+  acknowledgedPrefixLength?: number,
 ): readonly AcpPromptBlock[] {
   const resolved = resolvePiRequest(context);
 
   const text =
-    mode === "spawn" ? buildFlatPrompt(context) : buildLatestUserPrompt(context, toolUpdateDelta);
+    mode === "spawn"
+      ? buildFlatPrompt(context)
+      : acknowledgedPrefixLength !== undefined
+        ? buildTurnPrompt(context, acknowledgedPrefixLength, toolUpdateDelta)
+        : buildLatestUserPrompt(context, toolUpdateDelta);
 
   const last = resolved.messages[resolved.messages.length - 1];
   const images = extractTrailingImages(last);

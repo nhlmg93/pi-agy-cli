@@ -45,6 +45,24 @@ import { recordSpan } from "./tracing.ts";
 /** Brief window to coalesce simultaneous parallel MCP `tools/call` invocations. */
 const TOOL_BATCH_WINDOW_MS = 25;
 
+/** How long agy gets to end a cancelled ACP turn before the process is retired. */
+const CANCEL_SETTLE_MS = 5_000;
+
+/** Resolves true once `promise` settles, or false after `ms`. */
+function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    timer.unref?.();
+
+    const done = (): void => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+
+    promise.then(done, done);
+  });
+}
+
 export interface EpisodeRequest {
   readonly stream: AssistantMessageEventStream;
   readonly model: Model<Api>;
@@ -91,7 +109,9 @@ export function runEpisode(
       const prefixMatches =
         parked !== undefined &&
         parked.acknowledgedPrefixLength > 0 &&
-        resolved.messages.length > parked.acknowledgedPrefixLength &&
+        // `>=`: after an interrupted/failed turn agy acknowledged the request
+        // itself, so pi retrying that same request adds nothing new.
+        resolved.messages.length >= parked.acknowledgedPrefixLength &&
         historyHashOfPrefix(resolved.messages, parked.acknowledgedPrefixLength) ===
           parked.acknowledgedHistoryHash;
 
@@ -149,7 +169,12 @@ export function runEpisode(
         active = parked;
         toolUpdateDelta = diffToolSnapshots(parked.toolDigests, tools);
         active.handle.mcp.setTools(tools);
-        pendingBlocks = buildAcpPromptBlocks(request.context, "turn", toolUpdateDelta || undefined);
+        pendingBlocks = buildAcpPromptBlocks(
+          request.context,
+          "turn",
+          toolUpdateDelta || undefined,
+          parked.acknowledgedPrefixLength,
+        );
       }
 
       const bridge = request.bridge ?? createEventBridge(request.stream, request.model);
@@ -201,6 +226,54 @@ export function runEpisode(
       };
 
       let promptPromise: Promise<AcpPromptOutcome> | undefined = existingPromptPromise;
+
+      /**
+       * After the user interrupts, or a turn fails while agy is still running,
+       * keep the warm session instead of respawning (modelled on @pots/pi-agy):
+       * cancel the ACP turn, answer held tool calls with an error, and once agy
+       * ends the turn, park it as having seen this whole request. The next
+       * request then sends only what is new. Falls back to retiring when agy
+       * never received the request, exited, or ignores the cancel.
+       */
+      const parkAfterInterruption = (): Effect.Effect<void> =>
+        Effect.gen(function* () {
+          if (retiredActive) return;
+          const prompt = promptPromise;
+          const child = active.handle.child;
+          const alive = (): boolean =>
+            child.exitCode === null && child.signalCode === null && !child.killed;
+
+          if (!prompt || !alive()) return yield* retireActiveOnce();
+
+          cancelPromptOnce();
+
+          const heldIds = new Set([
+            ...active.handle.mcp.pendingToolCallIds(),
+            ...active.handle.mcp.drainBufferedToolCalls().map((call) => call.id),
+          ]);
+
+          for (const id of heldIds) {
+            active.handle.mcp.resolveToolCall(
+              id,
+              "Cancelled: the user interrupted this turn or it failed. Do not retry it unless asked.",
+              true,
+            );
+          }
+
+          const ended = yield* Effect.promise(() => settlesWithin(prompt, CANCEL_SETTLE_MS));
+
+          if (!ended || !alive()) return yield* retireActiveOnce();
+
+          yield* request.pool.park(sessionKey, {
+            ...active,
+            acknowledgedPrefixLength: resolved.messages.length,
+            acknowledgedHistoryHash: computeHistoryHash(resolved.messages),
+            pendingToolCallIds: [],
+            activePrompt: undefined,
+            toolDigests: nextToolDigests,
+            lastStepIdx: readSessionCursors(appDataDir, active.handle.sessionId).lastStepIdx,
+          });
+        });
 
       const episodeOutcome = yield* Effect.gen(function* () {
         if (mode === "turn" && agyModelId !== active.currentAgyModelId) {
@@ -481,14 +554,10 @@ export function runEpisode(
               cancelPromptOnce();
             }
           });
-        }).pipe(Effect.tapError(() => retireActiveOnce()));
+        }).pipe(Effect.tapError(() => parkAfterInterruption()));
 
         return result;
-      }).pipe(
-        Effect.onInterrupt(() =>
-          Effect.sync(cancelPromptOnce).pipe(Effect.andThen(retireActiveOnce())),
-        ),
-      );
+      }).pipe(Effect.onInterrupt(() => parkAfterInterruption()));
 
       const latestCursors = readSessionCursors(appDataDir, active.handle.sessionId);
       const nextPrefixLength = resolved.messages.length + 1;
