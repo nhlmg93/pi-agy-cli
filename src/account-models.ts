@@ -44,11 +44,13 @@ const ZERO_COST = {
 } as const;
 
 /**
- * Context windows as reported by `agy acp` `usage_update.size`. ACP reports
- * them only per live session, so they are kept here by vendor prefix.
+ * Context windows agy actually enforces, by vendor prefix. Gemini uses the
+ * `max_context_tokens` agy records per model call in its session DB
+ * (`gen_metadata` -> ctxWindow field 4), not the model's raw API limit, so pi's
+ * compaction threshold lines up with the window agy is working against.
  */
 const CONTEXT_WINDOWS: readonly (readonly [prefix: string, tokens: number])[] = [
-  ["gemini-", 1_048_576],
+  ["gemini-", 512_000],
   ["claude-", 1_000_000],
   ["gpt-oss-", 131_072],
 ];

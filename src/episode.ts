@@ -26,8 +26,9 @@ import {
   buildSpawnPrompts,
   computeHistoryHash,
   exceedsHandoffResultLimit,
-  extractTrailingToolResults,
+  extractHandoffInput,
   historyHashOfPrefix,
+  MAX_HANDOFF_RESULT_BYTES,
   resolvePiRequest,
   type PiInputContext,
 } from "./pi-context.ts";
@@ -79,7 +80,11 @@ export function runEpisode(
       const agyModelId = resolveAgyModelId(request.model, request.options?.reasoning);
       const resolved = resolvePiRequest(request.context);
       const tools = resolved.tools;
-      const incomingToolResults = extractTrailingToolResults(request.context);
+      // Tool results for held calls, plus any user messages pi queued while the
+      // tools ran. Steering rides with the results so the warm agy keeps its turn.
+      const handoffInput = extractHandoffInput(request.context);
+      const incomingToolResults = handoffInput.results;
+      const steeringText = handoffInput.steeringText;
 
       const parked = yield* request.pool.take(sessionKey);
 
@@ -99,8 +104,14 @@ export function runEpisode(
           parked.systemPrompt === resolved.systemPrompt,
         prefixMatches,
         pendingToolCallIds: parked?.pendingToolCallIds ?? [],
-        incomingToolResultIds: incomingToolResults.map((r) => r.toolCallId),
-        handoffResultsWithinLimit: !exceedsHandoffResultLimit(incomingToolResults),
+        // Images in a steering message cannot ride on an MCP result; respawn instead.
+        incomingToolResultIds: handoffInput.steeringHasImages
+          ? []
+          : incomingToolResults.map((r) => r.toolCallId),
+        handoffResultsWithinLimit: !exceedsHandoffResultLimit(
+          incomingToolResults,
+          MAX_HANDOFF_RESULT_BYTES - Buffer.byteLength(steeringText, "utf8"),
+        ),
       });
 
       let active: ParkedProcess;
@@ -369,13 +380,16 @@ export function runEpisode(
 
           // Listeners are now attached — start prompt or resolve held tool calls!
           if (mode === "handoff") {
+            const lastSuffix =
+              [toolUpdateDelta, steeringText].filter((part) => part).join("\n\n") || undefined;
+
             incomingToolResults.forEach((result, idx) => {
               const isLast = idx === incomingToolResults.length - 1;
               active.handle.mcp.resolveToolCall(
                 result.toolCallId,
                 result.content,
                 result.isError,
-                isLast && toolUpdateDelta ? toolUpdateDelta : undefined,
+                isLast ? lastSuffix : undefined,
               );
             });
           } else if (pendingBlocks) {

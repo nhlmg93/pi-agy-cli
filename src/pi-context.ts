@@ -33,7 +33,6 @@ export const PRELUDE_CHUNK_BYTES = 184_000;
 export const MAX_HANDOFF_RESULT_BYTES = 128_000;
 const MIN_HISTORY_HEADROOM_BYTES = 16_000;
 const MIN_TRUNCATED_ENTRY_BYTES = 1_024;
-const PRELUDE_ACK_SUFFIX = "\n\nReply with OK and wait for the next message.";
 
 /**
  * Built-in `agy` slash commands that `agy acp` intercepts anywhere inside a
@@ -419,66 +418,163 @@ export function buildFlatPrompt(context: PiInputContext): string {
   return buildFlatPromptFromResolved(resolvePiRequest(context));
 }
 
+const PART_FRAMING_DIGITS = "9999";
+
+function stagedPartHead(index: number, total: number): string {
+  return `[pi context part ${index}/${total}. More context follows before the final request. Do not summarize, answer, or call tools yet; reply with only OK.]\n\n`;
+}
+
+function stagedPartTail(index: number, total: number): string {
+  return `\n\n[End of context part ${index}/${total}. Reply with only OK.]`;
+}
+
+function finalPartHead(total: number): string {
+  return `[pi context part ${total}/${total} (final). Combine all ${total} parts above in order and now follow the instructions below.]\n\n`;
+}
+
+/** Worst-case framing bytes, so packing never depends on the final part count. */
+const STAGED_FRAMING_BYTES = utf8Bytes(
+  stagedPartHead(Number(PART_FRAMING_DIGITS), Number(PART_FRAMING_DIGITS)) +
+    stagedPartTail(Number(PART_FRAMING_DIGITS), Number(PART_FRAMING_DIGITS)),
+);
+const FINAL_FRAMING_BYTES = utf8Bytes(finalPartHead(Number(PART_FRAMING_DIGITS)));
+
+/** Code-unit index of the longest prefix of `text` within `maxBytes` UTF-8 bytes. */
+function utf8PrefixEnd(text: string, maxBytes: number): number {
+  let bytes = 0;
+  let end = 0;
+
+  for (const ch of text) {
+    const chBytes = utf8Bytes(ch);
+
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    end += ch.length;
+  }
+
+  return end;
+}
+
+/** Splits `text` so the tail is the longest suffix within `maxBytes` UTF-8 bytes. */
+function splitUtf8Tail(text: string, maxBytes: number): readonly [head: string, tail: string] {
+  const total = utf8Bytes(text);
+
+  if (total <= maxBytes) return ["", text];
+  let cut = utf8PrefixEnd(text, total - maxBytes);
+
+  while (cut < text.length && utf8Bytes(text.slice(cut)) > maxBytes) {
+    cut += text.codePointAt(cut)! > 0xffff ? 2 : 1;
+  }
+
+  return [text.slice(0, cut), text.slice(cut)];
+}
+
+/**
+ * Packs units, in order, into parts of at most `budgetBytes` (units joined by
+ * a blank line). Parts break at unit boundaries; a unit larger than a whole
+ * part is split on UTF-8 code-point boundaries. Nothing is dropped.
+ */
+function packParts(units: readonly string[], budgetBytes: number): readonly string[] {
+  const parts: string[] = [];
+  let current = "";
+
+  const flush = (): void => {
+    if (current) parts.push(current);
+    current = "";
+  };
+
+  for (const unit of units) {
+    const joined = current ? `${current}\n\n${unit}` : unit;
+
+    if (utf8Bytes(joined) <= budgetBytes) {
+      current = joined;
+      continue;
+    }
+
+    flush();
+
+    if (utf8Bytes(unit) <= budgetBytes) {
+      current = unit;
+      continue;
+    }
+
+    const pieces = splitUtf8Chunks(unit, budgetBytes);
+    parts.push(...pieces.slice(0, -1));
+    current = pieces[pieces.length - 1] ?? "";
+  }
+
+  flush();
+
+  return parts;
+}
+
 /**
  * Builds one or more ACP prompt turns for a `spawn` episode.
- * When system instructions + compacted tool schemas + live input would exceed
- * `REPLAY_BUDGET_BYTES` or starve history, instructions are sent first as
- * prelude prompt(s) so history and live input stay intact within `agy`'s
- * 192 KB single-prompt limit.
+ *
+ * A spawned `agy` starts empty, so it receives pi's whole conversation, in
+ * order: system/tool instructions, every history message, then the live input.
+ * When that fits `REPLAY_BUDGET_BYTES` it is one prompt. Otherwise it is
+ * replayed as framed parts (modelled on pi-agy-tether's turn planner): staged
+ * parts that agy acknowledges with "OK", then a final part holding the newest
+ * messages and the live input. Every part stays under `agy`'s 192,000-byte
+ * single-input limit. History is never dropped; pi's compaction bounds it.
  */
 export function buildSpawnPrompts(context: PiInputContext): readonly (readonly AcpPromptBlock[])[] {
   const resolved = resolvePiRequest(context);
   const headerText = buildHeaderSections(resolved).join("\n\n");
   const last = resolved.messages[resolved.messages.length - 1];
   const prior = last ? resolved.messages.slice(0, -1) : [];
-  const rawLiveSection = last ? renderLabeledMessage(last) : "";
+  const liveSection = last ? renderLabeledMessage(last) : "";
   const images = extractTrailingImages(last);
 
-  const headerBytes = utf8Bytes(headerText);
-  const rawLiveBytes = utf8Bytes(rawLiveSection);
+  const units = [
+    ...(headerText ? [headerText] : []),
+    ...prior.map((message) => renderLabeledMessage(message)),
+  ];
 
-  const needsPrelude =
-    headerBytes > 0 &&
-    (headerBytes + rawLiveBytes + 2 > REPLAY_BUDGET_BYTES ||
-      (prior.length > 0 &&
-        REPLAY_BUDGET_BYTES - headerBytes - rawLiveBytes - 2 < MIN_HISTORY_HEADROOM_BYTES));
+  const singleText = [...units, ...(liveSection ? [liveSection] : [])].join("\n\n");
 
-  if (!needsPrelude) {
-    const text = buildFlatPromptFromResolved(resolved);
+  if (utf8Bytes(singleText) <= REPLAY_BUDGET_BYTES) {
     const blocks: AcpPromptBlock[] = [];
 
-    if (text) blocks.push(textPromptBlock(text));
+    if (singleText) blocks.push(textPromptBlock(singleText));
     blocks.push(...images);
 
     return [blocks];
   }
 
-  const maxChunkBytes = PRELUDE_CHUNK_BYTES - utf8Bytes(PRELUDE_ACK_SUFFIX);
+  // Final part: the live input plus as many of the newest whole units as fit.
+  const finalBudget = REPLAY_BUDGET_BYTES - FINAL_FRAMING_BYTES;
+  const [liveOverflow, liveTail] = splitUtf8Tail(liveSection, finalBudget);
+  const finalUnits: string[] = liveTail ? [liveTail] : [];
+  let finalBytes = utf8Bytes(liveTail);
+  let staged = units.length;
 
-  const preludeChunks = splitUtf8Chunks(headerText, maxChunkBytes).map(
-    (chunk): readonly AcpPromptBlock[] => [textPromptBlock(chunk + PRELUDE_ACK_SUFFIX)],
-  );
+  if (!liveOverflow) {
+    while (staged > 0) {
+      const unitBytes = utf8Bytes(units[staged - 1]) + (finalUnits.length > 0 ? 2 : 0);
 
-  const liveCap =
-    prior.length > 0
-      ? Math.max(MIN_TRUNCATED_ENTRY_BYTES, REPLAY_BUDGET_BYTES - MIN_HISTORY_HEADROOM_BYTES)
-      : REPLAY_BUDGET_BYTES;
+      if (finalBytes + unitBytes > finalBudget) break;
+      finalUnits.unshift(units[staged - 1]);
+      finalBytes += unitBytes;
+      staged--;
+    }
+  }
 
-  const liveSection = last ? truncateUtf8Bytes(rawLiveSection, liveCap) : "";
-  const liveOverhead = liveSection ? utf8Bytes(liveSection) + 2 : 0;
-  const historyBudget = Math.max(0, REPLAY_BUDGET_BYTES - liveOverhead);
-  const packedHistory = packHistoryNewestFirst(prior, historyBudget);
-  const finalSections: string[] = [...packedHistory];
+  const stagedUnits = [...units.slice(0, staged), ...(liveOverflow ? [liveOverflow] : [])];
+  const stagedTexts = packParts(stagedUnits, PRELUDE_CHUNK_BYTES - STAGED_FRAMING_BYTES);
+  const total = stagedTexts.length + 1;
 
-  if (liveSection) finalSections.push(liveSection);
-  const finalText = finalSections.join("\n\n");
+  const stagedPrompts = stagedTexts.map((text, index): readonly AcpPromptBlock[] => [
+    textPromptBlock(`${stagedPartHead(index + 1, total)}${text}${stagedPartTail(index + 1, total)}`),
+  ]);
 
-  const finalBlocks: AcpPromptBlock[] = [];
+  const finalBlocks: AcpPromptBlock[] = [
+    textPromptBlock(`${finalPartHead(total)}${finalUnits.join("\n\n")}`),
+    ...images,
+  ];
 
-  if (finalText) finalBlocks.push(textPromptBlock(finalText));
-  finalBlocks.push(...images);
-
-  return [...preludeChunks, finalBlocks];
+  return [...stagedPrompts, finalBlocks];
 }
 
 export function buildLatestUserPrompt(context: PiInputContext, toolUpdateDelta?: string): string {
@@ -518,11 +614,14 @@ export function buildAcpPromptBlocks(
  * assistant message (used to feed held-open MCP `tools/call` responses on handoff).
  */
 export function extractTrailingToolResults(context: PiInputContext): readonly IncomingToolResult[] {
-  const resolved = resolvePiRequest(context);
+  return trailingToolResultsOf(resolvePiRequest(context).messages);
+}
+
+function trailingToolResultsOf(messages: readonly Message[]): readonly IncomingToolResult[] {
   const results: IncomingToolResult[] = [];
 
-  for (let i = resolved.messages.length - 1; i >= 0; i--) {
-    const msg = resolved.messages[i];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
 
     if (!msg || msg.role !== "toolResult") break;
     results.push({
@@ -535,4 +634,46 @@ export function extractTrailingToolResults(context: PiInputContext): readonly In
   }
 
   return results.reverse();
+}
+
+export interface HandoffInput {
+  readonly results: readonly IncomingToolResult[];
+  /** User messages pi queued while tools ran (steering), rendered for agy; empty if none. */
+  readonly steeringText: string;
+  /** Steering carries images, which an MCP tool result note cannot deliver. */
+  readonly steeringHasImages: boolean;
+}
+
+const STEERING_PREAMBLE =
+  "[The user sent the following message while you were working. Take it into account before continuing.]";
+
+/**
+ * Extracts what pi sends after a tool-calling assistant message: the trailing
+ * `toolResult`s for the held MCP calls plus any user messages pi queued after
+ * them (steering). Steering rides along with the last tool result so a warm
+ * `agy` keeps its turn instead of being respawned.
+ */
+export function extractHandoffInput(context: PiInputContext): HandoffInput {
+  const resolved = resolvePiRequest(context);
+  let end = resolved.messages.length;
+
+  while (end > 0 && resolved.messages[end - 1]?.role === "user") end--;
+
+  const steering = resolved.messages.slice(end);
+  const results = trailingToolResultsOf(resolved.messages.slice(0, end));
+
+  if (results.length === 0 || steering.length === 0) {
+    return { results, steeringText: "", steeringHasImages: false };
+  }
+
+  const steeringHasImages = steering.some(
+    (message) => Array.isArray(message.content) && message.content.some((b) => b.type === "image"),
+  );
+
+  const steeringText = [
+    STEERING_PREAMBLE,
+    ...steering.map((message) => renderLabeledMessage(message)),
+  ].join("\n\n");
+
+  return { results, steeringText, steeringHasImages };
 }
